@@ -31,7 +31,7 @@ use mtld3d_shared::{
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode,
+    MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary,
     MTLRenderPipelineDescriptor,
 };
 use rustc_hash::FxHashMap;
@@ -149,7 +149,7 @@ fn build_library_and_functions(device: &ProtocolObject<dyn MTLDevice>) -> Option
     // Pin `mathMode = Fast` for parity with the other inline compile sites
     // here. The upload shader's only arithmetic is integer channel widening
     // plus one divide by a constant, so the math mode cannot move a result.
-    options.setMathMode(MTLMathMode::Fast);
+    super::shader::set_compile_math_mode(&options, false);
     let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
         Ok(lib) => lib,
         Err(e) => {

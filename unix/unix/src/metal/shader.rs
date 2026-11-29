@@ -3,8 +3,22 @@ use mtld3d_shared::{
     MetalHandle,
     mtl_handle::{MTLDeviceKind, MTLFunctionKind, MTLLibraryKind},
 };
-use objc2::rc::Retained;
+use objc2::{rc::Retained, runtime::NSObjectProtocol, sel};
 use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode};
+
+/// Set the Metal shader math mode, falling back to `fastMathEnabled` on macOS 14.
+pub(crate) fn set_compile_math_mode(options: &MTLCompileOptions, safe: bool) {
+    if options.respondsToSelector(sel!(setMathMode:)) {
+        options.setMathMode(if safe {
+            MTLMathMode::Safe
+        } else {
+            MTLMathMode::Fast
+        });
+    } else {
+        #[allow(deprecated)]
+        options.setFastMathEnabled(!safe);
+    }
+}
 
 use crate::{
     LOG_TARGET,
@@ -50,7 +64,7 @@ pub fn compile_shader_library(
     // `[[position, invariant]]` holds and the vertex stage needs no Safe
     // mode. Pinned explicitly rather than relying on the language-version
     // default (Fast for MSL 3.1 and older, Relaxed from 3.2).
-    options.setMathMode(MTLMathMode::Fast);
+    set_compile_math_mode(&options, false);
     drop(preparation);
     let compile = mtld3d_shared::perf::NanosSetTimer::start(&raw mut timings.library_ns);
     let compiled = device.newLibraryWithSource_options_error(&source, Some(&options));

@@ -10,7 +10,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCompileOptions, MTLComputeCommandEncoder, MTLDevice, MTLLanguageVersion, MTLLibrary,
-    MTLMathMode, MTLOrigin, MTLPixelFormat, MTLResource, MTLResourceOptions, MTLSize,
+    MTLOrigin, MTLPixelFormat, MTLResource, MTLResourceOptions, MTLSize,
     MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 
@@ -82,7 +82,7 @@ kernel void transfer({depth_argument} {stencil_argument}
     options.setLanguageVersion(MTLLanguageVersion::Version2_4);
     // Safe because the kernel only moves stored depth floats and stencil bytes:
     // every value has to arrive bit for bit, so no float optimization may apply.
-    options.setMathMode(MTLMathMode::Safe);
+    super::shader::set_compile_math_mode(&options, true);
     let library = device
         .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
         .map_err(|e| log::error!(target: LOG_TARGET, "depth transfer library failed: {e}"))

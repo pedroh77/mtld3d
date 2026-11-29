@@ -39,7 +39,7 @@ use mtld3d_shared::{
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode, MTLPixelFormat,
+    MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLPixelFormat,
     MTLRenderPipelineDescriptor,
 };
 use rustc_hash::FxHashMap;
@@ -198,7 +198,7 @@ fn build_library_and_functions(device: &ProtocolObject<dyn MTLDevice>) -> Option
     // future-proof against an MSL bump). The clear-quad shader does a
     // constant-fed `out.color = u.color` write; the math-mode pin matters
     // only as documentation parity with the other compile sites here.
-    options.setMathMode(MTLMathMode::Fast);
+    super::shader::set_compile_math_mode(&options, false);
     let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
         Ok(lib) => lib,
         Err(e) => {
@@ -290,7 +290,7 @@ fn color_ps_function(
     let source = NSString::from_str(&color_ps_source(extra_present_mask));
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version2_4);
-    options.setMathMode(MTLMathMode::Fast);
+    super::shader::set_compile_math_mode(&options, false);
     let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
         Ok(lib) => lib,
         Err(e) => {
