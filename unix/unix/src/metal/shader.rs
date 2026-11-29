@@ -3,7 +3,11 @@ use mtld3d_shared::{
     MetalHandle,
     mtl_handle::{MTLDeviceKind, MTLFunctionKind, MTLLibraryKind},
 };
-use objc2::rc::Retained;
+use objc2::{
+    ClassType, extern_class, extern_methods,
+    rc::Retained,
+    runtime::{AnyObject, Sel},
+};
 use objc2_metal::{
     MTLCompileOptions, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary, MTLMathMode,
 };
@@ -13,8 +17,26 @@ use crate::{
     metal::handle::{IntoRetained, ReleaseRetain},
 };
 
-#[cfg(test)]
-mod tests;
+/// Pin the compile options' math mode to `Safe` or `Fast`, on every macOS.
+///
+/// `mathMode` arrived with macOS 15; macOS 14 Sonoma has only the
+/// `fastMathEnabled` flag it replaced, which carries the same choice: off is
+/// `Safe`, on is `Fast`. Those are the only two modes this tree asks for, and
+/// every compile site pins MSL 2.4, whose default mode is `Fast`.
+pub fn set_compile_math_mode(options: &MTLCompileOptions, safe: bool) {
+    if MTLCompileOptions::class().responds_to(Sel::register(c"setMathMode:")) {
+        options.setMathMode(if safe {
+            MTLMathMode::Safe
+        } else {
+            MTLMathMode::Fast
+        });
+        return;
+    }
+    let options: &AnyObject = options.as_ref();
+    if let Some(legacy) = options.downcast_ref::<LegacyCompileOptions>() {
+        legacy.set_fast_math_enabled(!safe);
+    }
+}
 
 /// Compile MSL source text into a library and resolve a single entry point.
 ///
@@ -54,7 +76,7 @@ pub fn compile_shader_library(
     // `[[position, invariant]]` holds and the vertex stage needs no Safe
     // mode. Pinned explicitly rather than relying on the language-version
     // default (Fast for MSL 3.1 and older, Relaxed from 3.2).
-    options.setMathMode(MTLMathMode::Fast);
+    set_compile_math_mode(&options, false);
     drop(preparation);
     let compile = mtld3d_shared::perf::NanosSetTimer::start(&raw mut timings.library_ns);
     let compiled = device.newLibraryWithSource_options_error(&source, Some(&options));
@@ -101,3 +123,27 @@ pub fn destroy_function(fn_handle: u64) {
     // SAFETY: just wrapped the unique canonical retain.
     unsafe { handle.release_retain() };
 }
+
+extern_class!(
+    /// `MTLCompileOptions`, declared again to carry the flag `mathMode` replaced.
+    ///
+    /// The same Objective-C class as `objc2_metal::MTLCompileOptions`, and an
+    /// instance is downcast to that type, a checked cast, before the flag is
+    /// set: only macOS 14 reaches it, and there the binding crate's own method
+    /// is marked deprecated because macOS 15 removed the flag.
+    #[unsafe(super(MTLCompileOptions))]
+    #[name = "MTLCompileOptions"]
+    struct LegacyCompileOptions;
+);
+
+impl LegacyCompileOptions {
+    extern_methods!(
+        /// Setter of the flag `mathMode` replaced: off is `Safe`, on is `Fast`.
+        #[unsafe(method(setFastMathEnabled:))]
+        #[unsafe(method_family = none)]
+        fn set_fast_math_enabled(&self, fast_math_enabled: bool);
+    );
+}
+
+#[cfg(test)]
+mod tests;

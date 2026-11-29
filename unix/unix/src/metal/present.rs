@@ -49,8 +49,8 @@ use mtld3d_shared::{
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCompileOptions, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary, MTLMathMode,
-    MTLPixelFormat, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLCompileOptions, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary, MTLPixelFormat,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState,
 };
 use rustc_hash::FxHashMap;
 
@@ -452,7 +452,7 @@ fn compile_library(
     // (existing `max(x, 0)` / `max(x, 1e-20)` clamps already guard the
     // domain). Applies to every fragment entry point; the VS is a
     // positional fullscreen triangle with no invariance concerns.
-    options.setMathMode(MTLMathMode::Fast);
+    super::shader::set_compile_math_mode(&options, false);
 
     let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
         Ok(lib) => lib,

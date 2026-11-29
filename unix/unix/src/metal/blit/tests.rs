@@ -21,7 +21,7 @@ fn blit_quad_msl_compiles_under_metal() {
     let source = NSString::from_str(BLIT_MSL);
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version2_4);
-    options.setMathMode(MTLMathMode::Fast);
+    super::super::shader::set_compile_math_mode(&options, false);
     let library = device
         .newLibraryWithSource_options_error(&source, Some(&options))
         .expect("blit-quad MSL must compile");
