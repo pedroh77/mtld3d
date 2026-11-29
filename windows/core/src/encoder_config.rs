@@ -61,6 +61,7 @@ impl WireValue for Mtld3dConfig {
             cursor_scale: <CursorScale>::read_wire(reader)?,
             cursor_software: <SoftwareCursorPolicy>::read_wire(reader)?,
             shader_cache_enable: <bool>::read_wire(reader)?,
+            shader_cache_dir: String::new(),
             shader_async_compile: <bool>::read_wire(reader)?,
             log_dir: <String>::read_wire(reader)?,
             bytecode_dump_dir: <String>::read_wire(reader)?,

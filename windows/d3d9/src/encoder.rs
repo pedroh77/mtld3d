@@ -128,10 +128,16 @@ impl EncoderThread {
         gpu_caps: GpuCaps,
         config: &Mtld3dConfig,
     ) -> Result<Self, i32> {
-        let cache_path = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|parent| parent.join("mtld3d_shaders.bin")))
-            .and_then(|path| crate::platform::unix_path(&path));
+        let cache_path = if config.shader_cache_dir.is_empty() {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|parent| parent.join("mtld3d_shaders.bin")))
+                .and_then(|path| crate::platform::unix_path(&path))
+        } else {
+            let dir = std::path::Path::new(&config.shader_cache_dir);
+            let _ = std::fs::create_dir_all(dir);
+            crate::platform::unix_path(&dir.join("mtld3d_shaders.bin"))
+        };
         if config.shader_cache_enable && cache_path.is_none() {
             mtld3d_shared::log_once_warn!(target: LOG_TARGET, "encoder: cannot translate game shader cache path");
         }

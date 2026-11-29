@@ -94,6 +94,10 @@ pub struct Mtld3dConfig {
     ///
     /// Default: `true`. File key: `shaderCache.enable`.
     pub shader_cache_enable: bool,
+    /// Directory the process's disk shader cache file (`mtld3d_shaders.bin`) goes into.
+    ///
+    /// Empty string = beside the executable. Default: `""`. File key: `shaderCache.dir`.
+    pub shader_cache_dir: String,
     /// Build first-seen shader libraries and render pipelines on worker threads.
     ///
     /// A draw whose build is still in flight is left out of the frame when
@@ -380,6 +384,7 @@ impl Default for Mtld3dConfig {
             cursor_scale: CursorScale::Auto,
             cursor_software: SoftwareCursorPolicy::Off,
             shader_cache_enable: true,
+            shader_cache_dir: String::new(),
             shader_async_compile: true,
             log_dir: String::new(),
             bytecode_dump_dir: String::new(),
@@ -520,6 +525,10 @@ pub fn log_options(cfg: &Mtld3dConfig) {
         target: crate::LOG_TARGET,
         "config: shader.asyncCompile = {}", cfg.shader_async_compile
     );
+    info!(
+        target: crate::LOG_TARGET,
+        "config: shaderCache.dir = {:?}", cfg.shader_cache_dir
+    );
     info!(target: crate::LOG_TARGET, "config: log.dir = {:?}", cfg.log_dir);
     info!(
         target: crate::LOG_TARGET,
@@ -647,6 +656,7 @@ fn apply(cfg: &mut Mtld3dConfig, source: &str, key: &str, value: &str) {
         "cursor.scale" => assign_cursor_scale(source, value, &mut cfg.cursor_scale),
         "cursor.software" => assign_cursor_software(source, value, &mut cfg.cursor_software),
         "shaderCache.enable" => assign_bool(source, key, value, &mut cfg.shader_cache_enable),
+        "shaderCache.dir" => value.clone_into(&mut cfg.shader_cache_dir),
         "shader.asyncCompile" => assign_bool(source, key, value, &mut cfg.shader_async_compile),
         "log.dir" => value.clone_into(&mut cfg.log_dir),
         "debug.bytecodeDumpDir" => value.clone_into(&mut cfg.bytecode_dump_dir),
