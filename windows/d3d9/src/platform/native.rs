@@ -123,6 +123,19 @@ pub fn lock_pages() -> PageSource {
     }
 }
 
+/// `mtld3d_set_present_hook`: register or clear an optional host C present hook.
+///
+/// The host's answer to a present is its own: `cb` gets every present of the
+/// process, with `userdata` handed back unchanged, from the presenter thread.
+/// The unix side's present hook documents the phases and the return codes.
+#[unsafe(export_name = "mtld3d_set_present_hook")]
+pub extern "system" fn set_present_hook(
+    cb: Option<mtld3d_unix::PresentHookFn>,
+    userdata: *mut c_void,
+) {
+    mtld3d_unix::set_present_hook(cb, userdata);
+}
+
 /// Run the unix side's handler for `code`, linked into the same library.
 ///
 /// # Safety

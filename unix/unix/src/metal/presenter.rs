@@ -41,7 +41,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -54,7 +54,7 @@ use mtld3d_shared::{
     mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MTLTextureKind, MetalHandle},
     perf::{CommandBufferRole, NanosSetTimer},
 };
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLDrawable, MTLOrigin, MTLPixelFormat, MTLResource, MTLSize, MTLTexture,
@@ -75,6 +75,149 @@ use crate::{LOG_TARGET, scheduling::ThreadClass};
 
 pub mod clock;
 mod wake_timer;
+
+/// Optional host-registered C present hook.
+///
+/// Called in phase `0` before `cb.commit()`, with the command buffer, the
+/// drawable and the frame's texture live, and in phase `1` after the commit,
+/// with `cmd_buf` and `drawable` null and no `PresentState` lock held. A hook
+/// returning `0` declines the frame, which falls back to mtld3d's own
+/// `encode_present`; `1` through `4` name what the hook encoded itself:
+/// - `1`: unpaced, into `cmd_buf` and `presentDrawable:`.
+/// - `2`: paced, into `cmd_buf` and `presentDrawable:`.
+/// - `3`: unpaced, and asks for the phase `1` call to present a second frame.
+/// - `4`: paced, and asks for the same phase `1` call, which a frame
+///   generator uses to emit the frame between two real ones.
+pub type PresentHookFn = unsafe extern "C" fn(
+    phase: u32,
+    device: *mut core::ffi::c_void,
+    queue: *mut core::ffi::c_void,
+    cmd_buf: *mut core::ffi::c_void,
+    layer: *mut core::ffi::c_void,
+    drawable: *mut core::ffi::c_void,
+    source: *mut core::ffi::c_void,
+    seq: u64,
+    userdata: *mut core::ffi::c_void,
+) -> i32;
+
+static PRESENT_HOOK_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+static PRESENT_HOOK_USERDATA: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Register or clear the optional host C present hook.
+pub fn set_present_hook(cb: Option<PresentHookFn>, userdata: *mut core::ffi::c_void) {
+    PRESENT_HOOK_USERDATA.store(userdata, Ordering::Release);
+    let ptr = cb.map_or(core::ptr::null_mut(), |f| f as *mut core::ffi::c_void);
+    PRESENT_HOOK_FN.store(ptr, Ordering::Release);
+}
+
+fn load_present_hook() -> Option<(PresentHookFn, *mut core::ffi::c_void)> {
+    let ptr = PRESENT_HOOK_FN.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let userdata = PRESENT_HOOK_USERDATA.load(Ordering::Acquire);
+    // SAFETY: `set_present_hook` only stores a valid `PresentHookFn` pointer.
+    let func: PresentHookFn = unsafe { core::mem::transmute(ptr) };
+    Some((func, userdata))
+}
+
+/// One present the host hook may take over, as the hook's phases see it.
+struct PresentFrame<'a> {
+    record: &'a Arc<DeviceRecord>,
+    attachment: Option<&'a Arc<attachment::Attachment>>,
+    cb: &'a ProtocolObject<dyn MTLCommandBuffer>,
+    layer: &'a CAMetalLayer,
+    drawable: &'a ProtocolObject<dyn CAMetalDrawable>,
+    source: &'a ProtocolObject<dyn MTLTexture>,
+    seq: u64,
+    /// The `nextDrawable` wait of this present, for the built-in pass's probe.
+    drawable_wait_ns: u64,
+}
+
+impl PresentFrame<'_> {
+    /// Encode this frame with mtld3d's own present pass; `true` when it is paced.
+    fn encode_builtin(&self) -> bool {
+        command::encode_present(
+            self.cb,
+            self.drawable,
+            &PresentEncode {
+                record: self.record,
+                attachment: self.attachment,
+                source: self.source,
+                seq: self.seq,
+                drawable_wait_ns: self.drawable_wait_ns,
+            },
+        )
+    }
+
+    /// Hand this frame to the hook's phase `0`; `(paced, the hook's answer)`.
+    ///
+    /// An answer of `0` or less leaves the frame to [`Self::encode_builtin`],
+    /// which is also the answer for no hook at all.
+    fn run_phase0(
+        &self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        func: PresentHookFn,
+        userdata: *mut core::ffi::c_void,
+    ) -> (bool, i32) {
+        let device = self.cb.device();
+        // SAFETY: every object passed is retained by the caller for the whole
+        // call, which is the hook's contract as [`PresentHookFn`] states it.
+        let answer = unsafe {
+            func(
+                0,
+                hook_ptr(&*device),
+                hook_ptr(queue),
+                hook_ptr(self.cb),
+                hook_ptr(self.layer),
+                hook_ptr(self.drawable),
+                hook_ptr(self.source),
+                self.seq,
+                userdata,
+            )
+        };
+        if answer > 0 {
+            (answer == 2 || answer == 4, answer)
+        } else {
+            (self.encode_builtin(), answer)
+        }
+    }
+
+    /// Hand the commited frame to the hook's phase `1`, which presents its own.
+    ///
+    /// The frame's objects outlive the call, and no `PresentState` lock is
+    /// held here, so a hook that submits work of its own cannot deadlock the
+    /// submit path waiting on this one.
+    fn run_phase1(
+        &self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        func: PresentHookFn,
+        userdata: *mut core::ffi::c_void,
+    ) {
+        let device = queue.device();
+        // SAFETY: `queue`, `device`, `layer` and `source` are retained by the
+        // caller for the whole call, and the two null slots are what the
+        // phase-1 contract gives a hook that presents its own frame.
+        unsafe {
+            func(
+                1,
+                hook_ptr(&*device),
+                hook_ptr(queue),
+                core::ptr::null_mut(),
+                hook_ptr(self.layer),
+                core::ptr::null_mut(),
+                hook_ptr(self.source),
+                self.seq,
+                userdata,
+            );
+        }
+    }
+}
+
+/// An Objective-C object as the opaque pointer [`PresentHookFn`] takes for it.
+const fn hook_ptr(object: &impl Message) -> *mut core::ffi::c_void {
+    core::ptr::from_ref(object).cast_mut().cast()
+}
 
 /// Slots a snapshot can copy into, per queue.
 ///
@@ -1026,16 +1169,20 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
         pop_and_drop(&mut inner, state);
         return true;
     };
-    let paced = command::encode_present(
-        &cb,
-        &drawable,
-        &PresentEncode {
-            record,
-            attachment: attachment.as_ref(),
-            source: &source,
-            seq,
-            drawable_wait_ns,
-        },
+    let frame = PresentFrame {
+        record,
+        attachment: attachment.as_ref(),
+        cb: &cb,
+        layer: &layer,
+        drawable: &drawable,
+        source: &source,
+        seq,
+        drawable_wait_ns,
+    };
+    let hook = load_present_hook();
+    let (paced, hook_rc) = hook.map_or_else(
+        || (frame.encode_builtin(), 0),
+        |(func, userdata)| frame.run_phase0(queue, func, userdata),
     );
     // A present that waits for the display finishes its frame once it is on
     // screen: its mark moves into the drawable's presented handler, which
@@ -1046,7 +1193,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
             .pending
             .front_mut()
             .and_then(|packet| packet.mark.take());
-        resolve_when_presented(&drawable, mark, attachment);
+        resolve_when_presented(&drawable, mark, frame.attachment.cloned());
     }
     super::upscale::retire_evicted(&cb, record.upscale());
     commit_present(record, &cb, seq);
@@ -1055,6 +1202,12 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
     drop(inner);
     state.submit_cv.notify_all();
     drop(packet);
+    // A hook that asked for a second frame presents it here, outside the lock
+    // and after this one is committed: its submit therefore never waits on a
+    // present of its own that cannot commit yet.
+    if let (Some((func, userdata)), 3..=4) = (hook, hook_rc) {
+        frame.run_phase1(queue, func, userdata);
+    }
     true
 }
 
