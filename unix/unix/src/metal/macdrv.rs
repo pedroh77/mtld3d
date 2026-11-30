@@ -296,6 +296,13 @@ fn finish_attach(
         mode,
     } = registered;
     attachment::publish_backing_scale(&att, backing_scale);
+    // Seed the screen pixel sizes at attach so sync_drawable_size caps the
+    // drawable to the physical panel on the very first present (even when
+    // color.hdr.enable = false and headroom refreshes do not run).
+    att.set_screen_pixels(&ScreenPixels {
+        panel: hint.panel,
+        frame: hint.frame,
+    });
     // The screen attach found, so the device's word holds it before the
     // first resize; the display-follow pass republishes it on the main
     // thread when the window reaches another screen.

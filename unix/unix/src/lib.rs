@@ -15,7 +15,9 @@ mod metal;
 mod shader_prewarm;
 mod shader_programs;
 
-pub use metal::{f64_to_u32_saturating, run_on_main_thread, view_pixels};
+pub use metal::{
+    PresentHookFn, f64_to_u32_saturating, run_on_main_thread, set_present_hook, view_pixels,
+};
 
 /// `log` target used by every call inside this crate.
 ///

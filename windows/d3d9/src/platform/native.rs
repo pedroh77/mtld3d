@@ -46,6 +46,15 @@ pub extern "system" fn direct3d_create9_ex(sdk_version: u32, out: *mut *mut c_vo
     create9_ex(sdk_version, out)
 }
 
+/// Register or clear an optional host C present hook for post-processing.
+#[unsafe(export_name = "mtld3d_set_present_hook")]
+pub extern "C" fn mtld3d_set_present_hook(
+    cb: Option<mtld3d_unix::PresentHookFn>,
+    userdata: *mut c_void,
+) {
+    mtld3d_unix::set_present_hook(cb, userdata);
+}
+
 /// Run the unix side's handler for `code`, linked into the same library.
 ///
 /// # Safety

@@ -34,7 +34,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -63,6 +63,48 @@ use super::{
     texture,
 };
 use crate::LOG_TARGET;
+
+/// Optional host-registered C present hook.
+///
+/// Called in phase `0` before `cb.commit()` (with `cmd_buf` and `drawable` live):
+/// - `0`: declined — fall back to mtld3d's built-in `encode_present`.
+/// - `1`: handled into `cmd_buf` + `presentDrawable:` (unpaced).
+/// - `2`: handled into `cmd_buf` + `presentDrawable:` (paced).
+/// - `3`: handled into `cmd_buf` + `presentDrawable:` (unpaced), and request a
+///   phase `1` post-commit callback (with `cmd_buf == null`, `drawable == null`,
+///   outside `PresentState`'s lock) to present a second frame (e.g. frame gen).
+pub type PresentHookFn = unsafe extern "C" fn(
+    phase: u32,
+    device: *mut core::ffi::c_void,
+    queue: *mut core::ffi::c_void,
+    cmd_buf: *mut core::ffi::c_void,
+    layer: *mut core::ffi::c_void,
+    drawable: *mut core::ffi::c_void,
+    source: *mut core::ffi::c_void,
+    seq: u64,
+    userdata: *mut core::ffi::c_void,
+) -> i32;
+
+static PRESENT_HOOK_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+static PRESENT_HOOK_USERDATA: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Register or clear the optional host C present hook.
+pub fn set_present_hook(cb: Option<PresentHookFn>, userdata: *mut core::ffi::c_void) {
+    PRESENT_HOOK_USERDATA.store(userdata, Ordering::Release);
+    let ptr = cb.map_or(core::ptr::null_mut(), |f| f as *mut core::ffi::c_void);
+    PRESENT_HOOK_FN.store(ptr, Ordering::Release);
+}
+
+fn load_present_hook() -> Option<(PresentHookFn, *mut core::ffi::c_void)> {
+    let ptr = PRESENT_HOOK_FN.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let userdata = PRESENT_HOOK_USERDATA.load(Ordering::Acquire);
+    // SAFETY: `set_present_hook` only stores a valid `PresentHookFn` pointer.
+    let func: PresentHookFn = unsafe { core::mem::transmute(ptr) };
+    Some((func, userdata))
+}
 
 /// Slots a snapshot can copy into, per queue.
 ///
@@ -1014,17 +1056,57 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
     };
     let label = objc2_foundation::NSString::from_str(&format!("mtld3d-present-{seq:#x}"));
     cb.setLabel(Some(&label));
-    let paced = command::encode_present(
-        &cb,
-        &drawable,
-        &PresentEncode {
-            record,
-            attachment: attachment.as_ref(),
-            source: &source,
-            seq,
-            drawable_wait_ns,
-        },
-    );
+    let hook = load_present_hook();
+    let mut hook_rc = 0i32;
+    let paced = if let Some((func, userdata)) = hook {
+        let dev = cb.device();
+        // SAFETY: all ObjC pointers are retained for the duration of this call.
+        hook_rc = unsafe {
+            func(
+                0,
+                core::ptr::from_ref::<ProtocolObject<dyn objc2_metal::MTLDevice>>(&*dev)
+                    as *mut core::ffi::c_void,
+                core::ptr::from_ref::<ProtocolObject<dyn MTLCommandQueue>>(queue)
+                    as *mut core::ffi::c_void,
+                core::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&*cb)
+                    as *mut core::ffi::c_void,
+                core::ptr::from_ref::<CAMetalLayer>(&*layer) as *mut core::ffi::c_void,
+                core::ptr::from_ref::<ProtocolObject<dyn CAMetalDrawable>>(&*drawable)
+                    as *mut core::ffi::c_void,
+                core::ptr::from_ref::<ProtocolObject<dyn MTLTexture>>(&*source)
+                    as *mut core::ffi::c_void,
+                seq,
+                userdata,
+            )
+        };
+        if hook_rc > 0 {
+            hook_rc == 2 || hook_rc == 4
+        } else {
+            command::encode_present(
+                &cb,
+                &drawable,
+                &PresentEncode {
+                    record,
+                    attachment: attachment.as_ref(),
+                    source: &source,
+                    seq,
+                    drawable_wait_ns,
+                },
+            )
+        }
+    } else {
+        command::encode_present(
+            &cb,
+            &drawable,
+            &PresentEncode {
+                record,
+                attachment: attachment.as_ref(),
+                source: &source,
+                seq,
+                drawable_wait_ns,
+            },
+        )
+    };
     // A present that waits for the display finishes its frame once it is on
     // screen: its mark moves into the drawable's presented handler, which
     // also tells the window's record whether the display showed it. Any
@@ -1076,6 +1158,29 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
     drop(inner);
     state.submit_cv.notify_all();
     drop(packet);
+    if (hook_rc == 3 || hook_rc == 4)
+        && let Some((func, userdata)) = hook
+    {
+        let dev = queue.device();
+        // SAFETY: `source`, `layer`, `queue`, and `dev` remain retained here,
+        // and `PresentState`'s lock is not held.
+        unsafe {
+            func(
+                1,
+                core::ptr::from_ref::<ProtocolObject<dyn objc2_metal::MTLDevice>>(&*dev)
+                    as *mut core::ffi::c_void,
+                core::ptr::from_ref::<ProtocolObject<dyn MTLCommandQueue>>(queue)
+                    as *mut core::ffi::c_void,
+                core::ptr::null_mut(),
+                core::ptr::from_ref::<CAMetalLayer>(&*layer) as *mut core::ffi::c_void,
+                core::ptr::null_mut(),
+                core::ptr::from_ref::<ProtocolObject<dyn MTLTexture>>(&*source)
+                    as *mut core::ffi::c_void,
+                seq,
+                userdata,
+            );
+        }
+    }
     true
 }
 
