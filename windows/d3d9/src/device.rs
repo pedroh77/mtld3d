@@ -11521,8 +11521,12 @@ extern "system" fn device_clear(
     }
     // A depth or stencil clear through an unscaled render target 0 over a
     // scaled depth surface lands in the plane, in the target's own space.
+    // A colour-only clear on the same mixed targets detaches the mismatched
+    // depth surface so Metal does not clip the clear to the depth extent.
     if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
         dev.open_depth_span();
+    } else if flags & D3DCLEAR_TARGET != 0 {
+        dev.detach_depth_for_color_clear();
     }
     // The first-person depth clear keeps the world's depth first, copied before this clear's op.
     dev.snapshot_world_depth_for_clear(flags);

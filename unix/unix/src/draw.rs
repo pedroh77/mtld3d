@@ -587,10 +587,9 @@ fn emit_draw_view(
     // its depth export when no depth buffer is bound (D3D9 discards the
     // write). The FF PS never writes depth and keeps the default key.
     if matches!(ps, PsSourceView::Programmable(_)) {
-        ps_variant.flags.set(
-            VariantFlags::NO_DEPTH_ATTACHMENT,
-            !snap.depth_stencil.contains(DepthStencilFlags::HAS_DEPTH),
-        );
+        ps_variant
+            .flags
+            .set(VariantFlags::NO_DEPTH_ATTACHMENT, !has_depth);
     }
     // Both emitters honour the table, so the flag rides on the shared PS key.
     ps_variant.flags.set(VariantFlags::LOD_BIAS, any_lod_table);

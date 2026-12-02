@@ -220,11 +220,26 @@ impl DepthSurface {
 pub struct DepthPlane {
     /// The planes held: slot 0 is the newest, slot 1 the one replaced first.
     planes: [Option<Plane>; PLANE_SLOTS],
-    /// The surface whose depth the plane holds while a span is open.
-    span: Option<DepthSurface>,
+    /// Whether a plane stands in for the bound depth surface, or the mismatched
+    /// depth surface was detached for a non-depth pass.
+    state: SpanState,
     /// The key of a plane that was refused, not asked for again.
     refused: Option<PlaneKey>,
     targets: Targets,
+}
+
+/// How the bound depth surface is currently represented on the encoder.
+enum SpanState {
+    /// Neither a plane nor a detach is active; the bound depth surface is attached.
+    None,
+    /// A mixed pass that neither reads nor writes depth or stencil detached the
+    /// mismatched depth surface (`DepthBinding::None`) so Metal does not clip
+    /// the pass to a smaller depth attachment. Holds the surface to rebind when
+    /// the pairing ends.
+    Detached(DepthSurface),
+    /// A plane stands in for the surface; closing carries the plane back and
+    /// rebinds the surface.
+    Open(DepthSurface),
 }
 
 /// How many planes a device keeps: a mixed pass's and one twin's, so a scaled pass and a
@@ -237,7 +252,7 @@ impl DepthPlane {
     pub const fn new() -> Self {
         Self {
             planes: [None, None],
-            span: None,
+            state: SpanState::None,
             refused: None,
             targets: Targets::Unknown,
         }
@@ -277,10 +292,11 @@ impl DepthPlane {
     ///
     /// True while a span is open and while the targets are classified as
     /// pairing on one grid, or with no plane serving them: the one test a draw
-    /// over such targets pays.
+    /// over such targets pays. False while depth is detached, so a later draw
+    /// that enables depth or stencil opens the span.
     #[must_use]
     pub const fn rules_out_span(&self) -> bool {
-        self.span.is_some() || matches!(self.targets, Targets::Unserved)
+        self.span_open() || matches!(self.targets, Targets::Unserved)
     }
 
     /// Whether a plane for `surface` was refused, so allocating one again is not worth a try.
@@ -297,7 +313,38 @@ impl DepthPlane {
     /// Whether a span is open, so a plane stands in for a depth surface.
     #[must_use]
     pub const fn span_open(&self) -> bool {
-        self.span.is_some()
+        matches!(self.state, SpanState::Open(_))
+    }
+
+    /// Whether the mismatched depth surface is detached for non-depth work.
+    #[must_use]
+    pub const fn is_detached(&self) -> bool {
+        matches!(self.state, SpanState::Detached(_))
+    }
+
+    /// Record that `surface` was detached from the encoder for non-depth work.
+    ///
+    /// Returns `true` on the `None → Detached` transition, `false` when already
+    /// detached or while a span is open.
+    pub fn detach(&mut self, surface: DepthSurface) -> bool {
+        if !matches!(self.state, SpanState::None) {
+            return false;
+        }
+        self.state = SpanState::Detached(surface);
+        true
+    }
+
+    /// Clear a detached state and return the depth surface to rebind on the encoder.
+    pub fn take_detached(&mut self) -> Option<DepthSurface> {
+        if matches!(self.state, SpanState::Detached(_)) {
+            let SpanState::Detached(surface) = core::mem::replace(&mut self.state, SpanState::None)
+            else {
+                unreachable!()
+            };
+            Some(surface)
+        } else {
+            None
+        }
     }
 
     /// The plane, when one of `surface`'s grid and format is allocated.
@@ -323,7 +370,7 @@ impl DepthPlane {
         handle: MetalHandle<MTLTextureKind>,
         surface: &DepthSurface,
     ) -> Option<MetalHandle<MTLTextureKind>> {
-        assert!(self.span.is_none(), "the plane of an open span is replaced");
+        assert!(!self.span_open(), "the plane of an open span is replaced");
         self.refused = None;
         let plane = Plane {
             handle,
@@ -339,9 +386,11 @@ impl DepthPlane {
     /// Open a span over `surface` and return the transfer that carries it into its plane.
     ///
     /// `None` when no plane of the surface's grid and format is allocated or a
-    /// span is already open; nothing changes then.
+    /// span is already open; nothing changes then. Transitions cleanly out of a
+    /// detached state without carrying anything back first, since detached
+    /// draws never wrote depth or stencil.
     pub fn open(&mut self, surface: DepthSurface) -> Option<DepthTransfer<StretchKind>> {
-        if self.span.is_some() {
+        if self.span_open() {
             return None;
         }
         let plane = self.plane_for(&surface)?;
@@ -356,7 +405,7 @@ impl DepthPlane {
             destination_size: surface.plane_grid.texture_size(),
             destination_format: surface.format,
         };
-        self.span = Some(surface);
+        self.state = SpanState::Open(surface);
         Some(transfer)
     }
 
@@ -366,7 +415,12 @@ impl DepthPlane {
     /// Panics if the open span has no plane, which [`Self::open`] and
     /// [`Self::replace_plane`] rule out.
     pub fn close(&mut self) -> Option<(DepthTransfer<StretchKind>, DepthSurface)> {
-        let surface = self.span.take()?;
+        if !self.span_open() {
+            return None;
+        }
+        let SpanState::Open(surface) = core::mem::replace(&mut self.state, SpanState::None) else {
+            unreachable!()
+        };
         let plane = self
             .plane_for(&surface)
             .expect("an open span has its plane");
@@ -384,12 +438,12 @@ impl DepthPlane {
         Some((transfer, surface))
     }
 
-    /// Forget an open span without carrying the plane back, for a frame that is dropped whole.
+    /// Forget an open span or detached state without carrying the plane back, for a frame that is dropped whole.
     ///
     /// The frame's bindings are reasserted after it, so the targets'
     /// classification goes with the span.
-    pub const fn abandon_span(&mut self) {
-        self.span = None;
+    pub fn abandon_span(&mut self) {
+        self.state = SpanState::None;
         self.targets = Targets::Unknown;
     }
 
@@ -401,7 +455,8 @@ impl DepthPlane {
     /// # Panics
     /// Panics while a span is open: close it first.
     pub fn take_planes(&mut self) -> Vec<MetalHandle<MTLTextureKind>> {
-        assert!(self.span.is_none(), "the plane of an open span is taken");
+        assert!(!self.span_open(), "the plane of an open span is taken");
+        self.state = SpanState::None;
         self.refused = None;
         self.targets = Targets::Unknown;
         self.planes
