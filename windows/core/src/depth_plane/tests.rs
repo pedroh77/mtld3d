@@ -500,3 +500,54 @@ fn a_dropped_frame_and_a_taken_plane_forget_the_targets() {
         "Reset and release replace the targets"
     );
 }
+
+#[test]
+fn detaching_for_non_depth_work_rebinds_on_take_and_upgrades_to_span() {
+    let mut planes = DepthPlane::new();
+    let format = PixelFormat::Depth32FloatStencil8;
+    planes.note_targets(Some(&surface(format)));
+
+    // Detach transitions None → Detached and keeps rules_out_span false so a
+    // subsequent depth-using draw can still open a span.
+    assert!(planes.detach(surface(format)));
+    assert!(planes.is_detached());
+    assert!(!planes.span_open());
+    assert!(!planes.rules_out_span());
+    assert!(!planes.detach(surface(format)), "already detached");
+    assert!(planes.close().is_none(), "not an open span");
+
+    // Closing a pairing via take_detached returns the original surface to rebind.
+    let rebind = planes.take_detached().expect("detached surface");
+    assert!(!planes.is_detached());
+    let DepthBinding::Eager(rebound, extent, scale) = rebind.binding() else {
+        panic!("detached surface rebinds by handle");
+    };
+    assert_eq!(
+        (rebound.raw(), extent, scale),
+        (0x10, (480, 360), THREE_QUARTERS)
+    );
+    assert!(planes.take_detached().is_none(), "taken once");
+
+    // Detached → Open upgrades cleanly when depth/stencil is enabled on the same pairing.
+    assert!(planes.detach(surface(format)));
+    planes.replace_plane(handle(0x20), &surface(format));
+    let into = planes
+        .open(surface(format))
+        .expect("opening a span replaces detached state");
+    assert!(!planes.is_detached());
+    assert!(planes.span_open());
+    assert!(planes.rules_out_span());
+    assert_eq!(end_handle(&into.source), 0x10);
+    assert_eq!(end_handle(&into.destination), 0x20);
+    assert!(
+        !planes.detach(surface(format)),
+        "cannot detach while a span is open"
+    );
+    assert!(planes.close().is_some());
+
+    // Dropping a frame clears detached state too.
+    assert!(planes.detach(surface(format)));
+    planes.abandon_span();
+    assert!(!planes.is_detached());
+    assert!(!planes.targets_known());
+}

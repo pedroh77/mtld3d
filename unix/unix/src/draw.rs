@@ -642,6 +642,7 @@ fn emit_draw_view(
             ps_variant.color_out_mask |= (exported & !encode) << 4;
         }
     }
+
     // Both emitters honour the table, so the flag rides on the shared PS key.
     ps_variant.flags.set(VariantFlags::LOD_BIAS, any_lod_table);
     ps_variant.point_filter_mask = point_filter_mask;

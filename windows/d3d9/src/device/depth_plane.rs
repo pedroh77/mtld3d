@@ -67,21 +67,59 @@ impl DeviceInner {
         self.open_span_over_mixed_targets();
     }
 
+    /// Detach a mismatched depth surface ahead of a colour-only clear on mixed targets.
+    ///
+    /// Metal intersects a render pass's dimensions across all attachments, so leaving a
+    /// smaller scaled depth surface attached to an unscaled colour target would clip the
+    /// colour clear to the depth surface's extent.
+    pub fn detach_depth_for_color_clear(&mut self) {
+        if !self.flags.contains(DeviceFlags::SCALED_SURFACES)
+            || self.depth_plane.rules_out_span()
+            || self.depth_plane.is_detached()
+            || self.classified_mixed_targets().is_none()
+        {
+            return;
+        }
+        self.detach_depth_over_mixed_targets();
+    }
+
     /// The draw half of [`Self::open_depth_span_for_draw`] over targets that may be mixed.
     ///
     /// Over mixed targets a draw that neither reads nor writes depth or
-    /// stencil leaves the depth surface as it is, so it opens nothing; the
-    /// draw after it that does opens the span. Kept out of line, so the draw
-    /// path carries only the tests of its caller; a device with no scaled
-    /// surface and targets on one grid never reach it.
+    /// stencil detaches the mismatched depth surface on the encoder (avoiding
+    /// a depth transfer while preventing Metal from clipping the pass to a
+    /// smaller depth attachment); a later draw that reads or writes depth or
+    /// stencil opens the plane span. Kept out of line, so the draw path
+    /// carries only the tests of its caller; a device with no scaled surface
+    /// and targets on one grid never reach it.
     #[inline(never)]
     fn open_depth_span_for_mixed_draw(&mut self) {
         let Some(has_stencil) = self.classified_mixed_targets() else {
             return;
         };
-        if draw_reads_or_writes(self.render_states(), has_stencil) {
+        if self.temporal.reactive_mask() || draw_reads_or_writes(self.render_states(), has_stencil) {
             self.open_span_over_mixed_targets();
+        } else {
+            self.detach_depth_over_mixed_targets();
         }
+    }
+
+    /// Detach the mismatched depth surface on the encoder for non-depth passes over mixed targets.
+    fn detach_depth_over_mixed_targets(&mut self) {
+        if self.depth_plane.is_detached() {
+            return;
+        }
+        let Some(surface) = self.mixed_depth_surface() else {
+            self.depth_plane.note_targets(None);
+            return;
+        };
+        if !self.depth_plane.detach(surface) {
+            return;
+        }
+        if self.frame_dump.active {
+            self.frame_dump_event("depth plane: depth detached for non-depth pass");
+        }
+        self.push_depth_binding_op(DepthBinding::None, false, false, 1);
     }
 
     /// Whether the bound targets are mixed, and then whether the depth surface has a stencil plane.
@@ -109,6 +147,7 @@ impl DeviceInner {
                 "depth plane: targets kept as mixed no longer pair as a pass the plane serves \
                  when a span opens → the pass draws into the depth surface"
             );
+            self.close_depth_span();
             self.depth_plane.note_targets(None);
             return;
         };
@@ -117,6 +156,7 @@ impl DeviceInner {
             .plane_for(&surface)
             .or_else(|| self.allocate_depth_plane(&surface))
         else {
+            self.close_depth_span();
             self.depth_plane.note_targets(None);
             return;
         };
@@ -144,26 +184,34 @@ impl DeviceInner {
         );
     }
 
-    /// Close the open span: carry the plane back into its surface and bind the surface again.
+    /// Close the open span (or reattach a detached depth surface): carry the plane back if
+    /// needed and bind the surface again.
     ///
     /// Called before anything replaces render target 0 or the depth binding,
     /// before a `StretchRect` that copies a depth surface or a RESZ resolve,
     /// and before every submission. The next draw re-reads its targets, so it
     /// opens a span again when its pass needs one.
     pub fn close_depth_span(&mut self) {
-        let Some((transfer, surface)) = self.depth_plane.close() else {
-            return;
-        };
-        if self.frame_dump.active {
-            self.frame_dump_event("depth plane: span closed");
+        if let Some((transfer, surface)) = self.depth_plane.close() {
+            if self.frame_dump.active {
+                self.frame_dump_event("depth plane: span closed");
+            }
+            self.push_control(ResolveDepthSurfaceOp { transfer });
+            let has_stencil = surface.has_stencil();
+            let sampleable = surface.is_sampleable();
+            // The binding `SetDepthStencilSurface` made for the surface, sampleable
+            // flag included.
+            self.push_depth_binding_op(surface.binding(), sampleable, has_stencil, 1);
+            self.mark_snapshot_dirty(SnapshotDirty::RT_DS);
+        } else if let Some(surface) = self.depth_plane.take_detached() {
+            if self.frame_dump.active {
+                self.frame_dump_event("depth plane: depth reattached");
+            }
+            let has_stencil = surface.has_stencil();
+            let sampleable = surface.is_sampleable();
+            self.push_depth_binding_op(surface.binding(), sampleable, has_stencil, 1);
+            self.mark_snapshot_dirty(SnapshotDirty::RT_DS);
         }
-        self.push_control(ResolveDepthSurfaceOp { transfer });
-        let has_stencil = surface.has_stencil();
-        let sampleable = surface.is_sampleable();
-        // The binding `SetDepthStencilSurface` made for the surface, sampleable
-        // flag included.
-        self.push_depth_binding_op(surface.binding(), sampleable, has_stencil, 1);
-        self.mark_snapshot_dirty(SnapshotDirty::RT_DS);
     }
 
     /// Close the open span and retire the plane, for `Reset` and the device's release.
@@ -175,7 +223,7 @@ impl DeviceInner {
     }
 
     /// Forget the open span of a frame that is dropped whole, which carries nothing back.
-    pub const fn abandon_depth_span(&mut self) {
+    pub fn abandon_depth_span(&mut self) {
         self.depth_plane.abandon_span();
     }
 
