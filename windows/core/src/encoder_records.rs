@@ -108,6 +108,35 @@ record!(SetViewportRecord {
     min_z: f32,
     max_z: f32
 });
+record!(TemporalDrawRecord {
+    jitter_x: f32,
+    jitter_y: f32,
+    mip_bias: f32,
+    reserved: u32
+});
+// The scene textures, settings and camera matrices one temporal upscale of the scaled scene takes.
+// `src_color_tex`, `dst_color_tex`, `world_depth_tex` and `fp_depth_tex` are opaque 64-bit texture
+// handles ([`mtld3d_shared::MetalHandle`]); zero means the slot is absent. `reproj_matrix` is
+// row-major, and `cam_params` holds the current camera, the previous camera and their position
+// offset. Four 64-bit handles, two `u32`s and fifty-six floats are 264 bytes with no implicit
+// padding, which the macro's offset assertions check.
+record!(TemporalUpscaleRecord {
+    src_color_tex: u64,
+    dst_color_tex: u64,
+    world_depth_tex: u64,
+    fp_depth_tex: u64,
+    flags: u32,
+    reactive_radius: u32,
+    reactive_value: f32,
+    jitter_x: f32,
+    jitter_y: f32,
+    raw_jit_x: f32,
+    raw_jit_y: f32,
+    mv_sign: f32,
+    cas_sharpness: f32,
+    reproj_matrix: [f32; 16],
+    cam_params: [f32; 33]
+});
 record!(SetVertexSamplerRecord {
     slot: u32,
     reserved: u32,

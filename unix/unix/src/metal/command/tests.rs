@@ -802,6 +802,7 @@ fn cpu_submit_failure_drain(upload_committed: bool) {
         description: &params,
         blits: &[],
         passes: &[],
+        temporal_upscales: &[],
     };
     let success = submit_frame_with(&record, &frame, |_| {
         if upload_committed {
@@ -1050,6 +1051,7 @@ fn frame_submission_accepts_empty_no_upload_and_all_upload_prefixes() {
             description: &params,
             blits: &[],
             passes,
+            temporal_upscales: &[],
         };
         let record = test_record(&queue);
         assert!(submit_frame(&record, &frame).success);
@@ -1097,6 +1099,7 @@ fn frame_submission_rejects_invalid_upload_prefix() {
             } else {
                 core::slice::from_ref(&pass)
             },
+            temporal_upscales: &[],
         };
         let record = test_record(&queue);
         let outcome = submit_frame(&record, &frame);
@@ -1427,6 +1430,7 @@ fn depth_plane_failure_aborts_the_pair_and_retry_retains_sources() {
                     description: &params,
                     blits: &rejected,
                     passes: &[],
+                    temporal_upscales: &[],
                 };
                 let record = test_record(&queue);
                 assert!(
@@ -1655,6 +1659,7 @@ fn a_committed_frame_wakes_the_frame_latency_wait() {
         description: &params,
         blits: &[],
         passes: &[],
+        temporal_upscales: &[],
     };
     assert!(
         submit_frame(&record, &frame).success,

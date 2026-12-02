@@ -77,11 +77,37 @@ pub struct SubmitDescription {
     pub failed_submission: RetirementCounter,
 }
 
+/// One temporal upscale the frame runs between two of its render passes.
+///
+/// `pass_index` is the index of the pass the upscale runs *before*, in the
+/// submitted pass list; `passes.len()` places it after the last pass. The four
+/// textures are opaque 64-bit [`MetalHandle`](mtld3d_shared::MetalHandle)
+/// values, zero for an absent slot.
+pub struct TemporalUpscaleStep {
+    pub pass_index: usize,
+    pub src_color_tex: u64,
+    pub dst_color_tex: u64,
+    pub world_depth_tex: u64,
+    pub fp_depth_tex: u64,
+    pub flags: u32,
+    pub reactive_radius: u32,
+    pub reactive_value: f32,
+    pub jitter_x: f32,
+    pub jitter_y: f32,
+    pub raw_jit_x: f32,
+    pub raw_jit_y: f32,
+    pub mv_sign: f32,
+    pub cas_sharpness: f32,
+    pub reproj_matrix: [f32; 16],
+    pub cam_params: [f32; 33],
+}
+
 /// Arrays borrowed from the payload only during native command replay.
 pub struct FrameSubmission<'a> {
     pub description: &'a SubmitDescription,
     pub blits: &'a [BlitCommand],
     pub passes: &'a [PassDescriptor],
+    pub temporal_upscales: &'a [TemporalUpscaleStep],
 }
 
 /// Native submission result, with elapsed timings in nanoseconds.

@@ -21,6 +21,19 @@ fn sized_surface(logical_size: (u32, u32), format: PixelFormat) -> DepthSurface 
         logical_size,
         format,
         scale: THREE_QUARTERS,
+        plane_grid: PlaneGrid::unscaled(logical_size),
+    }
+}
+
+/// An unscaled surface of `logical_size`, as an unscaled depth surface is.
+fn unscaled_surface(logical_size: (u32, u32), format: PixelFormat) -> DepthSurface {
+    DepthSurface {
+        texture: DepthTexture::Surface(handle(0x10)),
+        texture_size: logical_size,
+        logical_size,
+        format,
+        scale: RenderScale::IDENTITY,
+        plane_grid: PlaneGrid::unscaled(logical_size),
     }
 }
 
@@ -51,6 +64,7 @@ fn intz_level(id: TextureId, level: u32) -> DepthSurface {
         logical_size: (640 >> level, 480 >> level),
         format: PixelFormat::Depth32FloatStencil8,
         scale: THREE_QUARTERS,
+        plane_grid: PlaneGrid::unscaled((640 >> level, 480 >> level)),
     }
 }
 
@@ -282,11 +296,7 @@ fn a_plane_of_another_size_or_format_serves_no_surface() {
     planes.replace_plane(handle(0x20), &sized_surface((800, 600), format));
     assert!(planes.plane_for(&surface(format)).is_none());
     let old = planes.replace_plane(handle(0x30), &surface(format));
-    assert_eq!(
-        old.map(MetalHandle::raw),
-        Some(0x20),
-        "the replaced plane retires"
-    );
+    assert!(old.is_none(), "a free slot evicts nothing");
     assert!(
         planes
             .plane_for(&surface(PixelFormat::Depth32FloatStencil8))
@@ -297,6 +307,79 @@ fn a_plane_of_another_size_or_format_serves_no_surface() {
         planes.plane_for(&surface(format)).map(MetalHandle::raw),
         Some(0x30)
     );
+    assert_eq!(
+        planes
+            .plane_for(&sized_surface((800, 600), format))
+            .map(MetalHandle::raw),
+        Some(0x20),
+        "the other plane stays held"
+    );
+}
+
+#[test]
+fn planes_of_two_grids_coexist_and_the_older_one_is_evicted() {
+    let format = PixelFormat::Depth32FloatStencil8;
+    // The mixed shape's plane: unscaled at 640x480.
+    let mixed = surface(format);
+    // A twin: the same surface at a 75% grid.
+    let mut twin = unscaled_surface((640, 480), format);
+    twin.plane_grid = PlaneGrid {
+        logical_size: (640, 480),
+        scale: THREE_QUARTERS,
+    };
+    let other = sized_surface((800, 600), format);
+    let mut planes = DepthPlane::new();
+    assert!(planes.replace_plane(handle(0x20), &mixed).is_none());
+    assert!(planes.replace_plane(handle(0x30), &twin).is_none());
+    assert_eq!(
+        planes.plane_for(&mixed).map(MetalHandle::raw),
+        Some(0x20),
+        "the mixed shape's plane"
+    );
+    assert_eq!(
+        planes.plane_for(&twin).map(MetalHandle::raw),
+        Some(0x30),
+        "the twin's plane, same reported size and format, another grid"
+    );
+    let evicted = planes.replace_plane(handle(0x40), &other);
+    assert_eq!(
+        evicted.map(MetalHandle::raw),
+        Some(0x20),
+        "the older plane is evicted"
+    );
+    assert!(planes.plane_for(&mixed).is_none());
+    assert_eq!(planes.plane_for(&twin).map(MetalHandle::raw), Some(0x30));
+    assert_eq!(planes.plane_for(&other).map(MetalHandle::raw), Some(0x40));
+}
+
+#[test]
+fn a_twin_takes_the_render_target_grid_on_both_transfers() {
+    // An unscaled depth surface paired with a scaled render target 0: the twin is at the target's
+    // grid, so the transfer in is nearest down to it and the transfer back is nearest up.
+    let format = PixelFormat::Depth32FloatStencil8;
+    let mut twin = unscaled_surface((640, 480), format);
+    twin.plane_grid = PlaneGrid {
+        logical_size: (640, 480),
+        scale: THREE_QUARTERS,
+    };
+    let mut planes = DepthPlane::new();
+    planes.replace_plane(handle(0x20), &twin);
+    let into = planes.open(twin).expect("a twin of the target's grid");
+    assert_eq!(into.source_size, (640, 480));
+    assert_eq!(end_handle(&into.destination), 0x20);
+    assert_eq!(into.destination_size, (480, 360), "the target's texture");
+    assert_eq!(into.destination_format, format);
+    let (back, rebind) = planes.close().expect("the open span");
+    assert_eq!(back.source_size, (480, 360));
+    assert_eq!(
+        back.destination_size,
+        (640, 480),
+        "the surface's own texture"
+    );
+    let DepthBinding::Eager(_, extent, scale) = rebind.binding() else {
+        panic!("a standalone surface binds by its handle");
+    };
+    assert_eq!((extent, scale), ((640, 480), RenderScale::IDENTITY));
 }
 
 #[test]
@@ -316,7 +399,8 @@ fn a_refused_plane_is_remembered_until_a_plane_is_installed_or_taken() {
     planes.replace_plane(handle(0x20), &sized_surface((800, 600), format));
     assert!(!planes.refused_for(&surface(format)), "a new plane");
     planes.note_refused(&surface(format));
-    assert_eq!(planes.take_plane().map(MetalHandle::raw), Some(0x20));
+    let taken: Vec<u64> = planes.take_planes().into_iter().map(|h| h.raw()).collect();
+    assert_eq!(taken, vec![0x20]);
     assert!(!planes.refused_for(&surface(format)), "a taken plane");
 }
 
@@ -328,8 +412,9 @@ fn an_abandoned_span_carries_nothing_back() {
     assert!(planes.open(surface(format)).is_some());
     planes.abandon_span();
     assert!(planes.close().is_none());
-    assert_eq!(planes.take_plane().map(MetalHandle::raw), Some(0x20));
-    assert!(planes.take_plane().is_none());
+    let taken: Vec<u64> = planes.take_planes().into_iter().map(|h| h.raw()).collect();
+    assert_eq!(taken, vec![0x20]);
+    assert!(planes.take_planes().is_empty());
 }
 
 #[test]
@@ -408,7 +493,8 @@ fn a_dropped_frame_and_a_taken_plane_forget_the_targets() {
     assert!(!planes.targets_known(), "the dropped frame's bindings");
 
     planes.note_targets(None);
-    assert_eq!(planes.take_plane().map(MetalHandle::raw), Some(0x20));
+    let taken: Vec<u64> = planes.take_planes().into_iter().map(|h| h.raw()).collect();
+    assert_eq!(taken, vec![0x20]);
     assert!(
         !planes.targets_known(),
         "Reset and release replace the targets"

@@ -436,3 +436,50 @@ fn snapshot_equality_sees_every_byte() {
         assert_eq!(changed, copy, "edit {index} equals its copy");
     }
 }
+
+#[test]
+fn reactive_mask_writes_the_bit_and_keeps_the_depth_state() {
+    let mut snapshot = DepthStencilSnapshot::inert();
+    snapshot.depth_enable = 1;
+    snapshot.depth_write = 1;
+    snapshot.depth_func = narrow(D3DCMP_LESSEQUAL);
+    snapshot.apply_reactive_mask();
+    assert_eq!(snapshot.stencil_enable, 1, "the test is switched on");
+    assert_eq!(snapshot.depth_enable, 1, "the depth test is kept");
+    assert_eq!(snapshot.depth_write, 1, "depth write is kept");
+    assert_eq!(
+        snapshot.depth_func,
+        narrow(D3DCMP_LESSEQUAL),
+        "depth compare is kept"
+    );
+    assert_eq!(
+        snapshot.read_mask, 0,
+        "no read mask: the test ignores the stored bit"
+    );
+    assert_eq!(snapshot.write_mask, 0x80, "only bit 7 is written");
+    for face in [snapshot.front, snapshot.back] {
+        assert_eq!(face.func, narrow(D3DCMP_ALWAYS));
+        assert_eq!(face.fail_op, narrow(D3DSTENCILOP_KEEP));
+        assert_eq!(face.depth_fail_op, narrow(D3DSTENCILOP_KEEP));
+        assert_eq!(face.pass_op, narrow(D3DSTENCILOP_REPLACE));
+    }
+}
+
+#[test]
+fn reactive_mask_changes_the_snapshot_so_the_cache_keys_it_apart() {
+    let plain = DepthStencilSnapshot::inert();
+    let mut masked = plain;
+    masked.apply_reactive_mask();
+    assert!(plain != masked);
+    let mut again = plain;
+    again.apply_reactive_mask();
+    assert!(masked == again, "the mask is one fixed state");
+}
+
+#[test]
+fn reactive_mask_write_bit_fits_the_stencil_mask_width() {
+    assert_eq!(
+        crate::temporal::REACTIVE_STENCIL_VALUE & STENCIL_MASK_BITS,
+        0x80
+    );
+}

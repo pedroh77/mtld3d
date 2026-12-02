@@ -81,7 +81,7 @@ objc2-metal = { version = "0.3", features = [
     "MTLTypes",
     "MTLVertexDescriptor",
 ] }
-objc2-metal-fx = { version = "0.3", features = ["MTLFXSpatialScaler"] }
+objc2-metal-fx = { version = "0.3", features = ["MTLFXSpatialScaler", "MTLFXTemporalScaler"] }
 objc2-quartz-core = { version = "0.3", features = [
     "CABase",
     "CAMetalLayer",
