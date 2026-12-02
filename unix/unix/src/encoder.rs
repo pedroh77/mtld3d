@@ -99,7 +99,10 @@ use super::{
 use crate::metal::{
     capture_layer_loaded,
     handle::IntoRetained,
-    submission::{FrameSubmission, RetirementCounter, SubmissionOutcome, SubmitDescription},
+    submission::{
+        FrameSubmission, RetirementCounter, SubmissionOutcome, SubmitDescription,
+        TemporalUpscaleStep,
+    },
 };
 
 /// Sub-target for the per-draw breadcrumb emitted by `FrameEncoder::maybe_emit_draw_trace`.
@@ -577,6 +580,14 @@ struct FramePayload {
     ///
     /// Carried by the synthetic trailing `PassDescriptor`.
     trailing_blits: Vec<BlitCommand>,
+    /// The frame's temporal upscales, by the pass index each runs before.
+    ///
+    /// The native submission reads this while it encodes the pass list, so an
+    /// upscale lands between the passes the device recorded it between. A step
+    /// names the pass index recorded when the device sent it; an upscale is
+    /// only ever recorded between application passes, so the upload-pass prefix
+    /// the submit side skips keeps the indices aligned.
+    temporal_upscales: Vec<TemporalUpscaleStep>,
 }
 
 impl FramePayload {
@@ -600,6 +611,7 @@ impl FramePayload {
         self.descriptors.clear();
         self.frame_blit_commands.clear();
         self.trailing_blits.clear();
+        self.temporal_upscales.clear();
         self.scratch.clear();
     }
 }
@@ -848,6 +860,14 @@ pub struct FrameEncoder {
     last_bound: LastBoundCache,
     /// Derived LOD-bias uniform, keyed independently of per-pass bindings.
     lod_bias_table: sampler_state::LodBiasTableCache,
+    /// The temporal upscaling LOD bias the scaled scene's draws add to their sampler bias.
+    temporal_mip_bias: f32,
+    /// The frame's temporal upscales, ordered by the pass index they run before.
+    ///
+    /// Each names the index the next pass will take when the device records it,
+    /// so the submit side runs one just before the pass it precedes, and the one
+    /// recorded between the last pass and `Present` names `passes.len()`.
+    temporal_upscale_steps: Vec<TemporalUpscaleStep>,
     /// The fetch of the last draw with an attribute past its stream's stride.
     ///
     /// Lent to each such draw and handed back after it, so the storage is
@@ -1711,6 +1731,8 @@ impl FrameEncoder {
             },
             last_bound: LastBoundCache::new(),
             lod_bias_table: sampler_state::LodBiasTableCache::new(),
+            temporal_mip_bias: 0.0,
+            temporal_upscale_steps: Vec::new(),
             crossing_fetch: None,
             vs_bound_constants: SnapshotBytesCache::new(),
             ps_bound_constants: SnapshotBytesCache::new(),
@@ -2337,6 +2359,7 @@ impl FrameEncoder {
             fetch.forget_source();
         }
         self.frame_blit_commands.clear();
+        self.temporal_upscale_steps.clear();
         self.dump_draw = None;
         // A mid-frame flush does not end the D3D9 frame, so its clears still
         // stand for the draws after it.
@@ -5638,6 +5661,80 @@ impl FrameEncoder {
     ) {
         self.pass_state
             .set_viewport(x, y, width, height, min_z, max_z);
+    }
+
+    /// Set the temporal settings the draws from now on take: the viewport jitter and the LOD bias.
+    ///
+    /// Sent by the device whenever a draw's settings differ from the last ones sent.
+    pub fn set_temporal_draw(&mut self, jitter_x: f32, jitter_y: f32, mip_bias: f32) {
+        self.pass_state.set_viewport_jitter(jitter_x, jitter_y);
+        self.temporal_mip_bias = mip_bias;
+    }
+
+    /// Order a temporal upscale of the scaled scene after every pass recorded so far.
+    ///
+    /// The upscale reads what the passes before it wrote, so the open pass closes and the step
+    /// names the index the next pass will take: a step recorded between passes `i - 1` and `i`
+    /// carries `i`, and one recorded between the last pass and `Present` carries `passes.len()`.
+    /// The submit side runs a step before the first pass whose index reaches it, so the upscaled
+    /// colour is what the remaining passes sample and an upload pass spliced in later cannot push
+    /// a step past its pass.
+    pub fn begin_temporal_upscale_scene(
+        &mut self,
+        scene: mtld3d_core::temporal::TemporalUpscaleScene,
+    ) {
+        self.end_current_pass("temporal_upscale");
+        let flags = mtld3d_core::temporal::UpscaleFlags::from_bits_truncate(
+            u8::try_from(scene.flags & 0xff).unwrap_or(0),
+        );
+        let src_color_tex = if scene.src_color_tex != 0 {
+            self.get_texture_handle_by_id(TextureId::from_raw(scene.src_color_tex))
+        } else {
+            0
+        };
+        let dst_color_tex = if scene.dst_color_tex != 0 {
+            self.get_texture_handle_by_id(TextureId::from_raw(scene.dst_color_tex))
+        } else {
+            0
+        };
+        let world_depth_tex = if scene.world_depth_tex != 0
+            && flags.contains(mtld3d_core::temporal::UpscaleFlags::WORLD_DEPTH_IS_TEX_ID)
+        {
+            self.get_texture_handle_by_id(TextureId::from_raw(scene.world_depth_tex))
+        } else {
+            scene.world_depth_tex
+        };
+        let fp_depth_tex = if scene.fp_depth_tex != 0
+            && flags.contains(mtld3d_core::temporal::UpscaleFlags::FP_DEPTH_IS_TEX_ID)
+        {
+            self.get_texture_handle_by_id(TextureId::from_raw(scene.fp_depth_tex))
+        } else {
+            scene.fp_depth_tex
+        };
+        self.temporal_upscale_steps.push(TemporalUpscaleStep {
+            pass_index: self.pass_state.passes().len(),
+            src_color_tex,
+            dst_color_tex,
+            world_depth_tex,
+            fp_depth_tex,
+            flags: scene.flags,
+            reactive_radius: scene.reactive_radius,
+            reactive_value: scene.reactive_value,
+            jitter_x: scene.jitter.0,
+            jitter_y: scene.jitter.1,
+            raw_jit_x: scene.raw_jitter.0,
+            raw_jit_y: scene.raw_jitter.1,
+            mv_sign: scene.mv_sign,
+            cas_sharpness: scene.cas_sharpness,
+            reproj_matrix: scene.reproj_matrix,
+            cam_params: scene.cam_params,
+        });
+    }
+
+    /// The temporal LOD bias the draws from now on add to their sampler bias.
+    #[must_use]
+    pub const fn temporal_mip_bias(&self) -> f32 {
+        self.temporal_mip_bias
     }
 
     pub fn emit_scissor(&mut self, test_enable: bool, rect: [u32; 4]) {
@@ -10178,6 +10275,10 @@ fn finalize_submit(
     payload.passes = passes;
     payload.descriptors = descriptors;
     payload.trailing_blits = trailing_blits;
+    core::mem::swap(
+        &mut payload.temporal_upscales,
+        &mut enc.temporal_upscale_steps,
+    );
 
     let params = SubmitDescription {
         upload_pass_count,
@@ -10243,6 +10344,7 @@ fn execute_submit(
                 &[]
             },
             passes: &payload.descriptors,
+            temporal_upscales: &payload.temporal_upscales,
         };
         crate::metal::submit_frame(record, &frame)
     });

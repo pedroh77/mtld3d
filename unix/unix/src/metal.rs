@@ -25,6 +25,7 @@ mod record;
 mod sampler;
 mod shader;
 pub mod submission;
+mod temporal;
 mod texture;
 mod transient;
 mod upload_quad;

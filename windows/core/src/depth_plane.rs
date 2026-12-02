@@ -25,11 +25,17 @@
 //! plane's depth: the encoder carries the plane back into the level before
 //! such a draw whenever depth was written since it last did.
 //!
-//! The plane serves only that shape. A scaled render target 0 over a depth
-//! surface at another scale, unscaled or scaled otherwise, keeps the target's
-//! grid (`Pairing::Unserved`): the back buffer's scale follows its size under
-//! `render.panelFit`, so a target and a surface created at two sizes can keep
-//! two scales. The device warns once when a pass pairs them.
+//! A scaled render target 0 over a depth surface at another scale, unscaled
+//! or scaled otherwise (`Pairing::Unserved`), takes a twin instead: a plane at
+//! render target 0's own grid, so the pass's colour and depth share one raster.
+//! The twin is served from the same two-slot cache as the mixed shape's plane,
+//! keyed by its [`PlaneGrid`] and format, and the same transfers carry the
+//! surface into it and back. A nearest-texel transfer between two grids is
+//! lossy when the grids differ in scale, so a twin keeps the depth of the
+//! pass's own texels and resamples the rest of the surface; that trade is the
+//! price of drawing the pass on its target's grid. A multisampled or cube-face
+//! surface has no twin, and the device warns once when a pass pairs one with a
+//! scaled target.
 
 use mtld3d_shared::{MetalHandle, mtl::PixelFormat, mtl_handle::MTLTextureKind};
 
@@ -47,12 +53,13 @@ pub enum Pairing {
     Mixed,
     /// The mixed shape over a multisampled depth surface, which the transfer cannot write.
     MixedMultisampled,
-    /// Render target 0 scaled at another scale than the depth surface: no plane serves it.
+    /// Render target 0 scaled at another scale than the depth surface.
     ///
     /// A scaled target over an unscaled surface, or the two at two different
     /// scales, which a target and a surface kept across a change of the back
-    /// buffer's scale (`render.panelFit` follows its size) can be. The pass
-    /// keeps the target's grid, and its depth lands off the reported pixels.
+    /// buffer's scale (`render.panelFit` follows its size) can be. The device
+    /// serves it with a twin at the target's grid, unless the surface is
+    /// multisampled or a cube face, which no twin takes.
     Unserved,
 }
 
@@ -106,7 +113,7 @@ pub enum DepthTexture {
 
 impl DepthTexture {
     /// The transfer end that names this texture.
-    fn end(&self) -> StretchKind {
+    pub fn end(&self) -> StretchKind {
         match self {
             Self::Surface(handle) => StretchKind::DepthStencil(*handle),
             Self::Level(info, _) => StretchKind::Texture(info.clone()),
@@ -114,11 +121,42 @@ impl DepthTexture {
     }
 
     /// The Metal level a transfer reads or writes: 0 for a surface, the level's for a texture.
-    const fn metal_level(&self) -> u32 {
+    pub const fn metal_level(&self) -> u32 {
         match self {
             Self::Surface(_) => 0,
             Self::Level(info, level) => info.rasterized_level(*level),
         }
+    }
+}
+
+/// The grid a plane shares with the colour target: the extent D3D9 reports and the scale it is rasterized at.
+///
+/// A plane serving an unscaled render target 0 over a scaled surface is
+/// unscaled at the surface's reported size. A twin serving a scaled render
+/// target 0 is at that target's grid, so the pass's colour and depth share one
+/// raster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneGrid {
+    /// The extent D3D9 reports for the plane.
+    pub logical_size: (u32, u32),
+    /// What the plane is rasterized at.
+    pub scale: RenderScale,
+}
+
+impl PlaneGrid {
+    /// An unscaled grid of `logical_size`: the plane of a surface scaled apart from render target 0.
+    #[must_use]
+    pub const fn unscaled(logical_size: (u32, u32)) -> Self {
+        Self {
+            logical_size,
+            scale: RenderScale::IDENTITY,
+        }
+    }
+
+    /// The Metal extent the plane's texture is created at.
+    #[must_use]
+    pub fn texture_size(self) -> (u32, u32) {
+        self.scale.size(self.logical_size)
     }
 }
 
@@ -134,6 +172,9 @@ pub struct DepthSurface {
     pub format: PixelFormat,
     /// What the surface is rasterized at, for binding it again when the span closes.
     pub scale: RenderScale,
+    /// The grid the plane serving this surface is at: the surface's own for a plane of the mixed
+    /// shape, render target 0's for a twin.
+    pub plane_grid: PlaneGrid,
 }
 
 impl DepthSurface {
@@ -165,29 +206,37 @@ impl DepthSurface {
     }
 }
 
-/// The plane a device owns and the span that has it standing in for a depth surface.
+/// The planes a device owns and the span that has one standing in for a depth surface.
 ///
-/// The device allocates the plane, binds it while the span is open and
-/// retires it; this keeps which surface the plane holds and builds the
-/// transfers in and out. It also keeps what the device classified the bound
-/// targets as, so a draw whose render states changed asks no surface again:
-/// the device forgets the answer wherever render target 0, the depth binding
-/// or an implicit surface changes.
+/// The device allocates planes, binds one while the span is open and retires
+/// them; this keeps which surface the open span carries and builds the
+/// transfers in and out. A plane is keyed by its grid and format, so the
+/// planes held serve any surface of that key: a mixed pass's plane and the
+/// twins of a scaled render target over another scale coexist, two at a
+/// time. It also keeps what the device classified the bound targets as, so a
+/// draw whose render states changed asks no surface again: the device forgets
+/// the answer wherever render target 0, the depth binding or an implicit
+/// surface changes.
 pub struct DepthPlane {
-    plane: Option<Plane>,
+    /// The planes held: slot 0 is the newest, slot 1 the one replaced first.
+    planes: [Option<Plane>; PLANE_SLOTS],
     /// The surface whose depth the plane holds while a span is open.
     span: Option<DepthSurface>,
-    /// The reported size and format of a plane the device was refused, not asked for again.
+    /// The key of a plane that was refused, not asked for again.
     refused: Option<PlaneKey>,
     targets: Targets,
 }
+
+/// How many planes a device keeps: a mixed pass's and one twin's, so a scaled pass and a
+/// full-size pass alternating over one depth surface do not allocate per switch.
+const PLANE_SLOTS: usize = 2;
 
 impl DepthPlane {
     /// No plane allocated, no span open, and the targets not classified.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            plane: None,
+            planes: [None, None],
             span: None,
             refused: None,
             targets: Targets::Unknown,
@@ -227,7 +276,8 @@ impl DepthPlane {
     /// Whether no draw or clear can open a span now, from what is kept alone.
     ///
     /// True while a span is open and while the targets are classified as
-    /// pairing on one grid: the one test a draw over such targets pays.
+    /// pairing on one grid, or with no plane serving them: the one test a draw
+    /// over such targets pays.
     #[must_use]
     pub const fn rules_out_span(&self) -> bool {
         self.span.is_some() || matches!(self.targets, Targets::Unserved)
@@ -240,30 +290,31 @@ impl DepthPlane {
     }
 
     /// Remember that a plane for `surface` was refused, until a plane is installed or taken.
-    pub const fn note_refused(&mut self, surface: &DepthSurface) {
+    pub fn note_refused(&mut self, surface: &DepthSurface) {
         self.refused = Some(PlaneKey::of(surface));
     }
 
-    /// Whether a span is open, so the plane stands in for a depth surface.
+    /// Whether a span is open, so a plane stands in for a depth surface.
     #[must_use]
     pub const fn span_open(&self) -> bool {
         self.span.is_some()
     }
 
-    /// The plane, when one of `surface`'s reported size and format is allocated.
+    /// The plane, when one of `surface`'s grid and format is allocated.
     #[must_use]
     pub fn plane_for(&self, surface: &DepthSurface) -> Option<MetalHandle<MTLTextureKind>> {
         let key = PlaneKey::of(surface);
-        self.plane
-            .as_ref()
-            .filter(|plane| plane.key == key)
+        self.planes
+            .iter()
+            .flatten()
+            .find(|plane| plane.key == key)
             .map(|plane| plane.handle)
     }
 
-    /// Install a newly allocated plane for `surface` and hand back the one it replaces.
+    /// Install a newly allocated plane for `surface` and hand back the one it evicts.
     ///
-    /// The replaced plane is the caller's to retire. A refusal remembered
-    /// for an earlier key is forgotten.
+    /// With both slots held the older one is evicted; the caller retires it.
+    /// A refusal remembered for an earlier key is forgotten.
     ///
     /// # Panics
     /// Panics while a span is open: the plane in use cannot be replaced.
@@ -274,17 +325,20 @@ impl DepthPlane {
     ) -> Option<MetalHandle<MTLTextureKind>> {
         assert!(self.span.is_none(), "the plane of an open span is replaced");
         self.refused = None;
-        self.plane
-            .replace(Plane {
-                handle,
-                key: PlaneKey::of(surface),
-            })
-            .map(|plane| plane.handle)
+        let plane = Plane {
+            handle,
+            key: PlaneKey::of(surface),
+        };
+        // The newest plane takes slot 0 and the one in slot 1 is evicted to make room, if any.
+        let evicted = self.planes[PLANE_SLOTS - 1].take();
+        self.planes[PLANE_SLOTS - 1] = self.planes[0].take();
+        self.planes[0] = Some(plane);
+        evicted.map(|evicted| evicted.handle)
     }
 
-    /// Open a span over `surface` and return the transfer that carries it into the plane.
+    /// Open a span over `surface` and return the transfer that carries it into its plane.
     ///
-    /// `None` when no plane of the surface's size and format is allocated or a
+    /// `None` when no plane of the surface's grid and format is allocated or a
     /// span is already open; nothing changes then.
     pub fn open(&mut self, surface: DepthSurface) -> Option<DepthTransfer<StretchKind>> {
         if self.span.is_some() {
@@ -299,7 +353,7 @@ impl DepthPlane {
             source_samples: 1,
             destination: StretchKind::DepthStencil(plane),
             destination_level: 0,
-            destination_size: surface.logical_size,
+            destination_size: surface.plane_grid.texture_size(),
             destination_format: surface.format,
         };
         self.span = Some(surface);
@@ -314,14 +368,12 @@ impl DepthPlane {
     pub fn close(&mut self) -> Option<(DepthTransfer<StretchKind>, DepthSurface)> {
         let surface = self.span.take()?;
         let plane = self
-            .plane
-            .as_ref()
-            .expect("an open span has its plane")
-            .handle;
+            .plane_for(&surface)
+            .expect("an open span has its plane");
         let transfer = DepthTransfer {
             source: StretchKind::DepthStencil(plane),
             source_level: 0,
-            source_size: surface.logical_size,
+            source_size: surface.plane_grid.texture_size(),
             source_format: surface.format,
             source_samples: 1,
             destination: surface.texture.end(),
@@ -341,18 +393,22 @@ impl DepthPlane {
         self.targets = Targets::Unknown;
     }
 
-    /// Take the plane for retirement, and forget a remembered refusal and the targets.
+    /// Take every plane for retirement, and forget a remembered refusal and the targets.
     ///
     /// `Reset` and the device's release call this; both replace what the
     /// targets were classified from.
     ///
     /// # Panics
     /// Panics while a span is open: close it first.
-    pub fn take_plane(&mut self) -> Option<MetalHandle<MTLTextureKind>> {
+    pub fn take_planes(&mut self) -> Vec<MetalHandle<MTLTextureKind>> {
         assert!(self.span.is_none(), "the plane of an open span is taken");
         self.refused = None;
         self.targets = Targets::Unknown;
-        self.plane.take().map(|plane| plane.handle)
+        self.planes
+            .iter_mut()
+            .filter_map(Option::take)
+            .map(|plane| plane.handle)
+            .collect()
     }
 }
 
@@ -366,32 +422,33 @@ impl Default for DepthPlane {
 enum Targets {
     /// Not classified since a target, the depth binding or an implicit surface changed.
     Unknown,
-    /// No plane serves the pair: both on one grid, or a pairing left on the surface's grid.
+    /// No plane serves the pair: both on one grid, or a pairing no plane can serve.
     Unserved,
-    /// An unscaled render target 0 over a scaled depth surface the plane can serve.
+    /// A pairing a plane serves: an unscaled render target 0 over a scaled surface, or a
+    /// scaled render target 0 over a surface at another scale (a twin).
     Mixed {
         /// Whether that surface has a stencil plane.
         has_stencil: bool,
     },
 }
 
-/// The device's plane: a Private depth texture of one key.
+/// A plane held by the device: its Metal texture and the key it serves.
 struct Plane {
     handle: MetalHandle<MTLTextureKind>,
     key: PlaneKey,
 }
 
-/// What a plane serves: a depth surface's reported size and format.
-#[derive(PartialEq, Eq)]
+/// What a plane serves: a grid and a depth format.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PlaneKey {
-    logical_size: (u32, u32),
+    grid: PlaneGrid,
     format: PixelFormat,
 }
 
 impl PlaneKey {
     const fn of(surface: &DepthSurface) -> Self {
         Self {
-            logical_size: surface.logical_size,
+            grid: surface.plane_grid,
             format: surface.format,
         }
     }

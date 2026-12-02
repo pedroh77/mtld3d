@@ -127,6 +127,28 @@ fn execute_control(
             let r = borrow::<records::SetViewportRecord>(payload)?;
             enc.set_viewport(r.x, r.y, r.width, r.height, r.min_z, r.max_z);
         }
+        EncoderOpcode::SetTemporalDraw => {
+            let r = borrow::<records::TemporalDrawRecord>(payload)?;
+            enc.set_temporal_draw(r.jitter_x, r.jitter_y, r.mip_bias);
+        }
+        EncoderOpcode::TemporalUpscaleScene => {
+            let r = borrow::<records::TemporalUpscaleRecord>(payload)?;
+            enc.begin_temporal_upscale_scene(mtld3d_core::temporal::TemporalUpscaleScene {
+                src_color_tex: r.src_color_tex,
+                dst_color_tex: r.dst_color_tex,
+                world_depth_tex: r.world_depth_tex,
+                fp_depth_tex: r.fp_depth_tex,
+                flags: r.flags,
+                reactive_radius: r.reactive_radius,
+                reactive_value: r.reactive_value,
+                jitter: (r.jitter_x, r.jitter_y),
+                raw_jitter: (r.raw_jit_x, r.raw_jit_y),
+                mv_sign: r.mv_sign,
+                cas_sharpness: r.cas_sharpness,
+                reproj_matrix: r.reproj_matrix,
+                cam_params: r.cam_params,
+            });
+        }
         EncoderOpcode::SetVertexSampler => {
             let r = borrow::<records::SetVertexSamplerRecord>(payload)?;
             enc.set_vertex_sampler_binding(r.slot as usize, r.state);

@@ -8,8 +8,9 @@
 //! screen as wrong pixels, not a crash.
 
 use mtld3d_types::{
-    D3DDECLTYPE_UNUSED, D3DDECLUSAGE_BINORMAL, D3DDECLUSAGE_DEPTH, D3DDECLUSAGE_FOG,
-    D3DDECLUSAGE_TANGENT,
+    D3DDECL_END, D3DDECLTYPE_UNUSED, D3DDECLUSAGE_BINORMAL, D3DDECLUSAGE_BLENDINDICES,
+    D3DDECLUSAGE_BLENDWEIGHT, D3DDECLUSAGE_DEPTH, D3DDECLUSAGE_FOG, D3DDECLUSAGE_POSITION,
+    D3DDECLUSAGE_TANGENT, D3DVERTEXELEMENT9,
 };
 
 use super::*;
@@ -1406,4 +1407,40 @@ fn a_pretransformed_passthrough_skips_dropped_elements_repeats_and_overflow() {
         .map(|index| passthrough_code(D3DDECLUSAGE_COLOR, 2 + index))
         .collect();
     assert_eq!(rhw_passthrough(&elements)[..], expected[..]);
+}
+
+#[test]
+fn skinning_elements_mark_a_declaration_as_bones() {
+    let element = |stream: u16, usage: u8| D3DVERTEXELEMENT9 {
+        stream,
+        offset: 0,
+        type_: 0,
+        method: 0,
+        usage,
+        usage_index: 0,
+    };
+    let position = element(0, D3DDECLUSAGE_POSITION);
+    let weights = element(0, D3DDECLUSAGE_BLENDWEIGHT);
+    let indices = element(1, D3DDECLUSAGE_BLENDINDICES);
+    assert!(
+        !has_bone_elements(&[position]),
+        "a static mesh has no bones"
+    );
+    assert!(
+        has_bone_elements(&[position, weights]),
+        "blend weights mark bones"
+    );
+    assert!(
+        has_bone_elements(&[position, indices]),
+        "blend indices mark bones"
+    );
+    assert!(
+        !has_bone_elements(&[element(16, D3DDECLUSAGE_BLENDWEIGHT)]),
+        "stream 16 is past the table"
+    );
+    assert!(!has_bone_elements(&[]), "an empty declaration");
+    let packed = pack_vertex_decl(&[position, weights, D3DDECL_END]).expect("terminated");
+    assert!(packed.has_bones, "packing carries the flag");
+    let plain = pack_vertex_decl(&[position, D3DDECL_END]).expect("terminated");
+    assert!(!plain.has_bones);
 }

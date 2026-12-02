@@ -529,6 +529,40 @@ pub struct DepthTransfer<E = MetalHandle<MTLTextureKind>> {
     pub destination_format: PixelFormat,
 }
 
+/// The per-draw temporal settings: viewport jitter and the LOD bias the scaled scene's draws take.
+pub struct SetTemporalDrawOp {
+    pub jitter_x: f32,
+    pub jitter_y: f32,
+    pub mip_bias: f32,
+}
+
+/// One temporal upscale of the scaled scene, ordered between two application passes.
+///
+/// The textures are 64-bit [`mtld3d_shared::MetalHandle`]s, zero for an absent slot: the scene
+/// colour the scaled passes wrote, the full resolution colour the upscaler writes, the world depth
+/// the scene was drawn against and the first-person depth that replaces it where it holds. `flags`
+/// are `UpscaleFlags` bits, and `raw_jit_x` / `raw_jit_y` are the offsets of the unjittered frame
+/// so the upscaler can undo the jitter before it reprojects.
+pub struct TemporalUpscaleSceneOp {
+    pub src_color_tex: u64,
+    pub dst_color_tex: u64,
+    pub world_depth_tex: u64,
+    pub fp_depth_tex: u64,
+    pub flags: u32,
+    pub reactive_radius: u32,
+    pub reactive_value: f32,
+    pub jitter_x: f32,
+    pub jitter_y: f32,
+    pub raw_jit_x: f32,
+    pub raw_jit_y: f32,
+    pub mv_sign: f32,
+    pub cas_sharpness: f32,
+    /// Previous clip space mapped into the current one, row-major.
+    pub reproj_matrix: [f32; 16],
+    /// Current camera (`[0..15]`), previous camera (`[15..30]`) and their position offset.
+    pub cam_params: [f32; 33],
+}
+
 pub struct SetViewportOp {
     pub x: u32,
     pub y: u32,
@@ -789,6 +823,7 @@ impl TextureUploadJob {
 /// earlier native frame may still read them.
 pub enum Op {
     SetViewport(SetViewportOp),
+    SetTemporalDraw(SetTemporalDrawOp),
     SetVertexSampler(SetVertexSamplerOp),
     SetVertexTexture(SetVertexTextureOp),
     BindDepth(BindDepthOp),
@@ -825,6 +860,8 @@ pub enum Op {
     UploadTexture(UploadTextureOp),
     SetDumpDraw(SetDumpDrawOp),
     StageUpload(StageUploadOp),
+    /// Boxed: the camera matrices make this the largest control a rejected frame can retain.
+    TemporalUpscaleScene(Box<TemporalUpscaleSceneOp>),
 }
 
 bitflags::bitflags! {

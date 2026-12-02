@@ -11323,3 +11323,104 @@ fn rule_k_leaves_a_pass_with_another_colour_target_beside_render_target_0() {
     assert_eq!(pass.color_load(), ColorLoad::Load);
     assert_eq!(pass.extra_color()[0].load(), ColorLoad::Load);
 }
+
+#[test]
+fn viewport_jitter_is_emitted_only_when_it_changes_inside_a_pass() {
+    let mut s = fresh();
+    s.emit_command(dummy_draw());
+    let n0 = s.passes()[0].commands().len();
+    s.set_viewport_jitter(-0.4375, 0.25);
+    assert_eq!(s.viewport_jitter(), (-0.4375, 0.25));
+    assert_eq!(
+        s.passes()[0].commands().len(),
+        n0 + 1,
+        "a change emits once"
+    );
+    assert_eq!(
+        s.passes()[0].commands().last().map(|c| c.cmd),
+        Some(CommandType::SetViewportJitter as u32),
+    );
+    s.set_viewport_jitter(-0.4375, 0.25);
+    assert_eq!(
+        s.passes()[0].commands().len(),
+        n0 + 1,
+        "the same offset does not re-emit"
+    );
+    // A viewport set mid-pass takes the offset without a jitter command of its own.
+    s.set_viewport(0, 0, 320, 240, 0.0, 1.0);
+    assert_eq!(s.passes()[0].commands().len(), n0 + 2);
+}
+
+#[test]
+fn viewport_jitter_opens_with_the_pass_that_starts_while_it_is_set() {
+    let mut s = fresh();
+    s.set_viewport_jitter(0.125, -0.125);
+    s.emit_command(dummy_draw());
+    let cmds = s.passes()[0].commands();
+    let jitter = cmds
+        .iter()
+        .position(|c| c.cmd == CommandType::SetViewportJitter as u32)
+        .expect("the pass carries the jitter it opened with");
+    let first_draw = cmds.iter().position(Command::is_draw).expect("a draw");
+    assert!(
+        jitter < first_draw,
+        "the offset is set before the first draw"
+    );
+    assert_eq!(
+        s.passes()[0].viewport_jitter,
+        [0.125_f32.to_bits(), (-0.125_f32).to_bits()]
+    );
+}
+
+#[test]
+fn an_unjittered_pass_carries_no_jitter_command() {
+    let mut s = fresh();
+    s.emit_command(dummy_draw());
+    assert!(
+        s.passes()[0]
+            .commands()
+            .iter()
+            .all(|c| c.cmd != CommandType::SetViewportJitter as u32),
+        "the default path is unchanged",
+    );
+}
+
+#[test]
+fn rule_j_resets_a_joined_passes_offset_before_the_draws_that_read_it() {
+    // The first pass leaves the offset set; the second draws before setting it. Joined, the
+    // second's draws would read the first's offset, so the join puts a zero offset in front.
+    let target = tex(0x3000);
+    let mut s = fresh();
+    s.set_color_render_target(
+        target,
+        BB_SIZE.0,
+        BB_SIZE.1,
+        RT_FORMAT,
+        RenderScale::IDENTITY,
+    );
+    s.set_viewport_jitter(0.25, 0.25);
+    s.emit_command(dummy_draw());
+    s.end_current_pass("test");
+    s.set_viewport_jitter(0.0, 0.0);
+    s.emit_command(dummy_draw());
+    s.end_current_pass("test");
+    apply_submit_rules(&mut s);
+    assert_eq!(s.passes().len(), 1, "the passes join");
+    let cmds = s.passes()[0].commands();
+    let draws: Vec<usize> = cmds
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_draw())
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(draws.len(), 2);
+    let between = &cmds[draws[0] + 1..draws[1]];
+    let reset = between
+        .iter()
+        .find(|c| c.cmd == CommandType::SetViewportJitter as u32)
+        .expect("the join resets the offset before the second pass's draws");
+    assert_eq!(
+        f32::from_bits(u32::try_from(reset.param_b).expect("f32 bits fit u32")),
+        0.0
+    );
+}

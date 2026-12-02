@@ -45,7 +45,7 @@ use crate::{
         null_texture,
         presenter::PresentPacket,
         record::{DEPTH_SNAPSHOT_SLOTS, DepthCapture, DeviceRecord, is_scene_depth_candidate},
-        submission::{FrameSubmission, SubmissionOutcome, SubmitDescription},
+        submission::{FrameSubmission, SubmissionOutcome, SubmitDescription, TemporalUpscaleStep},
         texture::{mtl_pixel_format, new_texture},
         transient::{SubmitStamp, UploadRing},
         upscale::UpscaleCache,
@@ -709,9 +709,26 @@ fn encode_frame(
     }
     // The upload buffer's passes already set `passes_ns`; the draw passes add to it.
     let mut draw_passes_ns: u64 = 0;
+    // The upscale steps are recorded in pass order, so one cursor walks them
+    // beside the pass list: a step runs before the first pass whose index reaches
+    // it. An upload pass spliced in after the record moves every later index up
+    // by one, which that rule absorbs instead of dropping the step.
+    let mut pending_upscales = 0;
     {
         let _passes = NanosSetTimer::start(&raw mut draw_passes_ns);
         for (pass_idx, pass) in passes.iter().enumerate().skip(draw_pass_start) {
+            // An upscale runs between two render passes, so it is encoded before
+            // the pass that samples its output rather than inside one.
+            if !encode_temporal_upscales_before(
+                ctx.device,
+                record.temporal(),
+                frame,
+                &cmd_buf,
+                pass_idx,
+                &mut pending_upscales,
+            ) {
+                return false;
+            }
             let scene_depth = depth_capture.as_deref_mut().is_some_and(|capture| {
                 capture_depth_before_pass(ctx.device, &cmd_buf, pass, capture)
             });
@@ -722,7 +739,24 @@ fn encode_frame(
                 capture_depth_after_pass(pass, scene_depth, capture);
             }
         }
+        // The last upscale may follow the last pass: `Present` shows its output,
+        // so it runs here, with no pass left to encode it in front of.
+        if !encode_temporal_upscales_before(
+            ctx.device,
+            record.temporal(),
+            frame,
+            &cmd_buf,
+            passes.len(),
+            &mut pending_upscales,
+        ) {
+            return false;
+        }
     }
+    debug_assert_eq!(
+        pending_upscales,
+        frame.temporal_upscales.len(),
+        "every recorded temporal upscale names a pass of the submitted frame"
+    );
     outcome.timings.passes_ns = outcome.timings.passes_ns.saturating_add(draw_passes_ns);
     ctx.ring.end_submission(&ctx.stamp);
     ctx.planes.end_submission(&ctx.stamp);
@@ -2905,6 +2939,80 @@ fn new_depth_snapshot(
     Some(unsafe { MetalHandle::<MTLTextureKind>::new(Retained::into_raw(texture) as u64) })
 }
 
+/// Encode every temporal upscale the frame recorded to run before `pass_idx`.
+///
+/// A step names the pass index the device recorded it at. `pending` walks the
+/// steps in pass order, so each one runs once, before the first pass whose index
+/// reaches it; `passes.len()` is the index after the last pass, where an upscale
+/// whose output `Present` reads lands.
+fn encode_temporal_upscales_before(
+    device: &ProtocolObject<dyn MTLDevice>,
+    temporal: &super::temporal::TemporalUpscalerCache,
+    frame: &FrameSubmission<'_>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    pass_idx: usize,
+    pending: &mut usize,
+) -> bool {
+    while let Some(step) = frame.temporal_upscales.get(*pending) {
+        if step.pass_index > pass_idx {
+            break;
+        }
+        if !encode_temporal_upscale_step(device, temporal, cmd_buf, step) {
+            return false;
+        }
+        *pending += 1;
+    }
+    true
+}
+
+/// Encode one temporal upscale of the scaled scene between two render passes.
+///
+/// The render pass that produced the scene colour and the depth it was drawn
+/// against ended before this runs, so a compute encoder and `MetalFX` scaler
+/// can read both before the back buffer draws full-resolution HUD on top.
+fn encode_temporal_upscale_step(
+    device: &ProtocolObject<dyn MTLDevice>,
+    temporal: &super::temporal::TemporalUpscalerCache,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    step: &TemporalUpscaleStep,
+) -> bool {
+    if cmd_buf.status() == MTLCommandBufferStatus::Error {
+        return false;
+    }
+    trace!(
+        target: LOG_TARGET,
+        "temporal upscale before pass {}: {:#x} -> {:#x} (wd {:#x}, fp {:#x}) flags {:#x} \
+         jitter ({}, {}) raw ({}, {}) mv_sign {} cas {} reactive {}@{}",
+        step.pass_index,
+        step.src_color_tex,
+        step.dst_color_tex,
+        step.world_depth_tex,
+        step.fp_depth_tex,
+        step.flags,
+        step.jitter_x,
+        step.jitter_y,
+        step.raw_jit_x,
+        step.raw_jit_y,
+        step.mv_sign,
+        step.cas_sharpness,
+        step.reactive_value,
+        step.reactive_radius,
+    );
+    temporal.encode(device, cmd_buf, step)
+}
+
+/// The `MTLViewport` at `base` (x, y, width, height, near, far), its origin moved by `jitter`.
+fn jittered_viewport(base: [f64; 6], jitter: (f64, f64)) -> MTLViewport {
+    MTLViewport {
+        originX: base[0] + jitter.0,
+        originY: base[1] + jitter.1,
+        width: base[2],
+        height: base[3],
+        znear: base[4],
+        zfar: base[5],
+    }
+}
+
 fn encode_pass(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     pass: &PassDescriptor,
@@ -3169,6 +3277,10 @@ fn encode_pass(
         // PE side then dropped never gets its pop, so the depth is tracked
         // here and any group still open is closed before `endEncoding`.
         let mut debug_group_depth: u32 = 0;
+        // The viewport origin offset of this pass, and the last viewport it set without the offset
+        // (x, y, width, height, near, far). A pass starts with no offset and no viewport.
+        let mut viewport_jitter = (0.0_f64, 0.0_f64);
+        let mut base_viewport: Option<[f64; 6]> = None;
         for (i, cmd) in commands.iter().enumerate() {
             mtld3d_shared::crumb!("pass:cmd", u64::from(cmd.cmd), i as u64);
             match CommandType::from_repr(cmd.cmd) {
@@ -3208,15 +3320,25 @@ fn encode_pass(
                     let max_z_bits = u32::try_from(cmd.param_c >> 32).expect("u64 >> 32 fits u32");
                     let max_z = f32::from_bits(max_z_bits);
                     let vp_y = u32::try_from(cmd.param_d).expect("viewport y packed as u32");
-                    let viewport = MTLViewport {
-                        originX: f64::from(vp_x),
-                        originY: f64::from(vp_y),
-                        width: f64::from(cmd.param_a),
-                        height: f64::from(height),
-                        znear: f64::from(min_z),
-                        zfar: f64::from(max_z),
-                    };
-                    encoder.setViewport(viewport);
+                    let base = [
+                        f64::from(vp_x),
+                        f64::from(vp_y),
+                        f64::from(cmd.param_a),
+                        f64::from(height),
+                        f64::from(min_z),
+                        f64::from(max_z),
+                    ];
+                    base_viewport = Some(base);
+                    encoder.setViewport(jittered_viewport(base, viewport_jitter));
+                }
+                Some(CommandType::SetViewportJitter) => {
+                    viewport_jitter = (
+                        f64::from(f32::from_bits(to_u32(cmd.param_b))),
+                        f64::from(f32::from_bits(to_u32(cmd.param_c))),
+                    );
+                    if let Some(base) = base_viewport {
+                        encoder.setViewport(jittered_viewport(base, viewport_jitter));
+                    }
                 }
                 Some(CommandType::SetVertexBytes) => {
                     let ptr = core::ptr::NonNull::new(cmd.param_b as *mut c_void);

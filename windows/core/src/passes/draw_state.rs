@@ -37,7 +37,8 @@ const STENCIL_REFERENCE: usize = 5;
 const DEPTH_BIAS: usize = 6;
 const BLEND_COLOR: usize = 7;
 const VISIBILITY_RESULT_MODE: usize = 8;
-const VERTEX_BUFFERS: usize = 9;
+const VIEWPORT_JITTER: usize = 9;
+const VERTEX_BUFFERS: usize = VIEWPORT_JITTER + 1;
 const FRAGMENT_BUFFERS: usize = VERTEX_BUFFERS + BUFFER_SLOTS;
 const FRAGMENT_TEXTURES: usize = FRAGMENT_BUFFERS + BUFFER_SLOTS;
 const FRAGMENT_SAMPLERS: usize = FRAGMENT_TEXTURES + LAST_BOUND_MAX_STAGES;
@@ -46,7 +47,7 @@ const VERTEX_SAMPLERS: usize = VERTEX_TEXTURES + VERTEX_SAMPLER_SLOTS;
 const SLOT_COUNT: usize = VERTEX_SAMPLERS + VERTEX_SAMPLER_SLOTS;
 
 /// The classes from this one on hold bindings, compared only where they were bound before.
-const FIRST_BINDING_CLASS: usize = 9;
+const FIRST_BINDING_CLASS: usize = 10;
 
 /// Bit `n` set for every slot `n` a binding class holds.
 const BINDING_SLOTS: u128 =
@@ -61,7 +62,7 @@ const _: () = assert!(CLASSES[FIRST_BINDING_CLASS].1 == VERTEX_BUFFERS);
 /// The state classes a fingerprint hashes separately, as `(name, first slot, end slot)`.
 ///
 /// The name is what a mismatch reports. Every slot belongs to exactly one class.
-const CLASSES: [(&str, usize, usize); 13] = [
+const CLASSES: [(&str, usize, usize); 14] = [
     ("viewport", VIEWPORT, VIEWPORT + 1),
     ("depth-stencil state", DEPTH_STENCIL, DEPTH_STENCIL + 1),
     ("cull mode", CULL_MODE, CULL_MODE + 1),
@@ -83,6 +84,7 @@ const CLASSES: [(&str, usize, usize); 13] = [
         VISIBILITY_RESULT_MODE,
         VISIBILITY_RESULT_MODE + 1,
     ),
+    ("viewport jitter", VIEWPORT_JITTER, VIEWPORT_JITTER + 1),
     ("vertex buffers", VERTEX_BUFFERS, FRAGMENT_BUFFERS),
     ("fragment buffers", FRAGMENT_BUFFERS, FRAGMENT_TEXTURES),
     (
@@ -243,6 +245,7 @@ impl EncoderReplay {
             CommandType::SetDepthBias => self.set(DEPTH_BIAS, bits),
             CommandType::SetBlendColor => self.set(BLEND_COLOR, bits),
             CommandType::SetVisibilityResultMode => self.set(VISIBILITY_RESULT_MODE, bits),
+            CommandType::SetViewportJitter => self.set(VIEWPORT_JITTER, bits),
             CommandType::SetVertexBuffer => {
                 self.set_slot(VERTEX_BUFFERS, BUFFER_SLOTS, index, bits);
             }

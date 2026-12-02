@@ -120,6 +120,13 @@ pub enum CommandType {
     PopDebugGroup = 26,
     /// `encoder.setTriangleFillMode(mode)`
     SetTriangleFillMode = 27,
+    /// Sub-pixel origin offset of the viewport, in render pixels.
+    ///
+    /// `param_b` and `param_c` carry the x and y offsets as `f32` bits. The
+    /// offset is added to the origin of every viewport this pass sets, from
+    /// the last `SetViewport` on, and it is applied to the viewport already
+    /// set, so a change takes effect at once. It starts at zero in each pass.
+    SetViewportJitter = 28,
 }
 
 /// Dimensionality of the opaque-black texture a null-texture bind selects.
@@ -204,6 +211,18 @@ impl Command {
             param_b: (min_z.to_bits() as u64) << 32 | height as u64,
             param_c: (max_z.to_bits() as u64) << 32 | x as u64,
             param_d: y as u64,
+        }
+    }
+
+    /// Set the viewport origin offset (see [`CommandType::SetViewportJitter`]).
+    #[must_use]
+    pub const fn set_viewport_jitter(x: f32, y: f32) -> Self {
+        Self {
+            cmd: CommandType::SetViewportJitter as u32,
+            param_a: 0,
+            param_b: x.to_bits() as u64,
+            param_c: y.to_bits() as u64,
+            param_d: 0,
         }
     }
 

@@ -504,12 +504,13 @@ fn emit_draw_view(
     // render grid, coarser than the presented size warrants; `render.lodBias`
     // adds the compensating `log2(scale)` to every stage the shader samples,
     // on top of the game's own bias. Zero at the identity and for a target
-    // the scale does not reach, so the default path is untouched.
-    let scale_bias = if enc.config().render_lod_bias {
+    // the scale does not reach, so the default path is untouched. Temporal
+    // upscaling adds its own term to the scaled scene's draws, set per draw.
+    let scale_bias = (if enc.config().render_lod_bias {
         enc.target_scale().lod_bias()
     } else {
         0.0
-    };
+    }) + enc.temporal_mip_bias();
     // An explicit level takes the game's bias in its row, never the scale
     // term, which compensates a LOD computed on the reduced grid.
     let mut lod_bias = [0.0f32; mtld3d_core::sampler_state::LOD_BIAS_SLOTS];

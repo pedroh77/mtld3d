@@ -18,7 +18,10 @@ use mtld3d_types::{
     D3DSTENCILOP_REPLACE, RENDER_STATE_COUNT,
 };
 
-use crate::convert::{d3d_to_metal_cmp, d3d_to_metal_stencil_op};
+use crate::{
+    convert::{d3d_to_metal_cmp, d3d_to_metal_stencil_op},
+    temporal::REACTIVE_STENCIL_VALUE,
+};
 
 /// Packed-bits key for the depth-stencil state cache.
 ///
@@ -92,6 +95,15 @@ const REPLACE_FACE: StencilFaceState = StencilFaceState {
     pass_op: OP_REPLACE,
 };
 
+/// The reactive mask's face: keeps what is stored, and writes the reference
+/// where a fragment lands.
+const MASK_FACE: StencilFaceState = StencilFaceState {
+    func: CMP_ALWAYS,
+    fail_op: OP_KEEP,
+    depth_fail_op: OP_KEEP,
+    pass_op: OP_REPLACE,
+};
+
 /// Input view of the render states that select an `MTLDepthStencilState`.
 ///
 /// Raw D3D values preserve 1:1 fidelity with the game input. Both
@@ -137,6 +149,20 @@ impl PartialEq for DepthStencilSnapshot {
 impl Eq for DepthStencilSnapshot {}
 
 impl DepthStencilSnapshot {
+    /// Turn the stencil test into the reactive mask's write of [`REACTIVE_STENCIL_VALUE`].
+    ///
+    /// Both faces replace the stored bit with the reference wherever a fragment lands, and
+    /// the read mask is zero, so the test never depends on what an earlier draw left. The
+    /// depth fields are kept. The reference itself is the draw's stencil reference, which
+    /// the caller sets to the same value.
+    pub const fn apply_reactive_mask(&mut self) {
+        self.stencil_enable = 1;
+        self.front = MASK_FACE;
+        self.back = MASK_FACE;
+        self.read_mask = 0;
+        self.write_mask = REACTIVE_STENCIL_VALUE;
+    }
+
     /// Depth and stencil both inert.
     ///
     /// The state for a helper draw that must leave the attachment untouched.

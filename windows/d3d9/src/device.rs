@@ -23,6 +23,7 @@ mod depth_plane;
 mod extended;
 mod frame_dump;
 mod mem_watch;
+mod temporal;
 use mtld3d_core::{
     api_lock::{ApiGuard, ApiLock},
     caps,
@@ -443,6 +444,13 @@ pub struct DeviceInner {
     /// Asked again by `set_backbuffer_dims` and when an attach reports
     /// another screen ([`Self::follow_screen`]).
     back_buffer_scale: mtld3d_core::render_scale::BackBufferScale,
+    /// The scene-only temporal render scale, `None` when temporal upscaling is off.
+    ///
+    /// Set once at creation from `temporal_config()`. Under it the back buffer
+    /// stays native and the targets sized to the back buffer, or to the scene
+    /// camera's extent, rasterize at this scale instead, with one sample
+    /// ([`Self::target_scale`]).
+    temporal_scene_scale: Option<mtld3d_core::render_scale::RenderScale>,
     /// Currently-bound vertex declaration (null = none).
     ///
     /// Uses the `Bound` ownership marker — swaps bump the wrapper's
@@ -774,6 +782,12 @@ pub struct DeviceInner {
     /// `device/depth_plane.rs` opens and closes its spans; the bindings
     /// above keep naming the depth surface the application bound.
     depth_plane: mtld3d_core::depth_plane::DepthPlane,
+    /// The temporal upscaling frame state: the frame counter, the jitter, the
+    /// scaled-scene depth and the world snapshot.
+    ///
+    /// Written at `Present` and by the draws and clears `device/temporal.rs` records.
+    temporal: mtld3d_core::temporal::TemporalFrameState,
+    temporal_output: Option<self::temporal::TemporalUpscaleOutput>,
     /// Live `IDirect3DTexture9` objects.
     ///
     /// Populated in `texture_create` after `Box::into_raw`; entries removed in
@@ -1081,17 +1095,55 @@ impl DeviceInner {
     /// not one of those: it is still bound and drawn into, so it takes the
     /// scale and its staging resamples past its texture, the way the lockable
     /// back buffer's does.
-    pub const fn scale_for_created_target(
+    pub fn scale_for_created_target(
         &self,
         width: u32,
         height: u32,
         is_target: bool,
     ) -> mtld3d_core::render_scale::RenderScale {
-        if is_target && width == self.backbuffer_width && height == self.backbuffer_height {
-            self.render_scale
-        } else {
-            mtld3d_core::render_scale::RenderScale::IDENTITY
+        self.target_scale(width, height, is_target).0
+    }
+
+    /// The scale a target created at `width`x`height` rasterizes at, and whether it is a temporal scene target.
+    ///
+    /// Under scene-only temporal upscaling a target is a scene target when it
+    /// is the back buffer's size or the scene camera's extent (the camera
+    /// reports it once the renderer has set it), and it takes the temporal
+    /// scale. Otherwise a target at the back buffer's size takes the back
+    /// buffer's scale, as before. A temporal target is single-sampled: the
+    /// create paths force `SurfaceMultiSample::NONE` on it.
+    pub fn target_scale(
+        &self,
+        width: u32,
+        height: u32,
+        is_target: bool,
+    ) -> (mtld3d_core::render_scale::RenderScale, bool) {
+        if is_target {
+            if let Some(scale) = self.temporal_scene_scale_for(width, height) {
+                return (scale, true);
+            }
+            if width == self.backbuffer_width && height == self.backbuffer_height {
+                return (self.render_scale, false);
+            }
         }
+        (mtld3d_core::render_scale::RenderScale::IDENTITY, false)
+    }
+
+    /// The temporal scale for a target of this size, when it is a scene target.
+    fn temporal_scene_scale_for(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Option<mtld3d_core::render_scale::RenderScale> {
+        let scale = self.temporal_scene_scale?;
+        if width == self.backbuffer_width && height == self.backbuffer_height {
+            return Some(scale);
+        }
+        let camera = mtld3d_core::temporal::query_scene_camera()?;
+        (camera.scene_w != 0
+            && camera.scene_h != 0
+            && (width, height) == (camera.scene_w, camera.scene_h))
+            .then_some(scale)
     }
 
     pub const fn scissor_rect(&self) -> D3DRECT {
@@ -2269,6 +2321,15 @@ impl DeviceInner {
         if let Err(hr) = self.encoder.send_frame(frame) {
             return hr;
         }
+        // Temporal upscaling advances with the frame: the next frame's jitter and the
+        // per-frame flags. The scene is upscaled only where the device scaled it.
+        if !self.temporal.upscaled_this_frame() {
+            mtld3d_core::temporal::set_scene_cas_active(false);
+        }
+        self.temporal.on_present(
+            &mtld3d_core::temporal::temporal_config(),
+            self.temporal_scene_scale.is_some(),
+        );
         self.frame_dump_present(crate::capture::take_request(), seq);
         drop(stall);
         // What winemac's `nextDrawable` override did on every present, done
@@ -3631,6 +3692,8 @@ pub struct DeviceCreateInfo {
     pub render_scale: mtld3d_core::render_scale::RenderScale,
     /// `render.scale` (forced to identity where unusable), `render.panelFit` and the screen.
     pub back_buffer_scale: mtld3d_core::render_scale::BackBufferScale,
+    /// The scene-only temporal render scale, `None` when temporal upscaling is off.
+    pub temporal_scene_scale: Option<mtld3d_core::render_scale::RenderScale>,
     pub encoder: EncoderThread,
     pub current_frame: FrameData,
     pub render_states: [u32; RENDER_STATE_COUNT],
@@ -3727,7 +3790,9 @@ impl Direct3DDevice9 {
             backbuffer_sample_count: info.backbuffer_sample_count,
             depth_stencil_handle: info.depth_stencil_handle,
             depth_stencil_format: info.depth_stencil_format,
-            flags: if info.render_scale.is_identity() {
+            // Scene-only temporal mode rasterizes scene targets at a scale the
+            // back buffer does not have, so the mixed-grid machinery is always on.
+            flags: if info.render_scale.is_identity() && info.temporal_scene_scale.is_none() {
                 info.initial_flags
             } else {
                 info.initial_flags | DeviceFlags::SCALED_SURFACES
@@ -3739,6 +3804,7 @@ impl Direct3DDevice9 {
             backbuffer_height: info.backbuffer_height,
             render_scale: info.render_scale,
             back_buffer_scale: info.back_buffer_scale,
+            temporal_scene_scale: info.temporal_scene_scale,
             vertex_decl: CachedComPtr::null(),
             fvf_decl_cache: rustc_hash::FxHashMap::default(),
             last_fvf_bind: (0, core::ptr::null_mut()),
@@ -3809,6 +3875,11 @@ impl Direct3DDevice9 {
             cur_autogen_rt_ids: [None; RENDER_TARGET_SLOTS],
             last_depth_binding: None,
             depth_plane: mtld3d_core::depth_plane::DepthPlane::new(),
+            temporal: mtld3d_core::temporal::TemporalFrameState::for_device(
+                &mtld3d_core::temporal::temporal_config(),
+                info.temporal_scene_scale.is_some(),
+            ),
+            temporal_output: None,
             live_textures: Mutex::new(rustc_hash::FxHashMap::default()),
             departed_textures: DepartedTextures::default(),
             retired_while_failed: Vec::new(),
@@ -4720,6 +4791,7 @@ extern "system" fn device_release(this: *mut c_void) -> u32 {
         // The plane retires through the same queue as the surfaces below,
         // ahead of the flush that delivers them.
         device_inner.release_depth_plane();
+        device_inner.release_temporal_resources();
         device_inner.bound_rt_mut().teardown();
         device_inner.bound_buffers_mut().teardown();
         device_inner.stage_bindings_mut().teardown();
@@ -5663,6 +5735,7 @@ fn reset_impl(this: *mut c_void, present_params: *mut c_void, call: ResetCall) -
     // surface it can name is still alive; the targets this `Reset` binds pair
     // anew.
     dev.release_depth_plane();
+    dev.release_temporal_resources();
     // Captured before the configuration below changes what the held
     // surfaces resolve to.
     let held = dev.hold_implicit_surfaces();
@@ -8099,7 +8172,14 @@ fn allocate_color_target(
     // SAFETY: `device_inner` is the live owning device, non-null for every
     // caller of this fn (they hold it from the device thunk).
     let device = unsafe { &*device_inner };
-    let scale = device.scale_for_created_target(width, height, usage & D3DUSAGE_RENDERTARGET != 0);
+    let (scale, temporal) = device.target_scale(width, height, usage & D3DUSAGE_RENDERTARGET != 0);
+    // A temporal scene target is single-sampled: the scene it is drawn into
+    // is resolved by the upscaler, not by MSAA at the reduced size.
+    let multi_sample = if temporal {
+        SurfaceMultiSample::NONE
+    } else {
+        multi_sample
+    };
     let (render_width, render_height) = scale.size((width, height));
     let mut params = CreateColorTargetParams {
         device_handle,
@@ -8422,7 +8502,14 @@ extern "system" fn device_create_depth_stencil_surface(
     // same size as the colour attachment it is bound with. The surface still
     // reports `width`/`height`. A differently-sized depth surface is a shadow
     // map or similar and keeps its own resolution.
-    let scale = obj.inner().scale_for_created_target(width, height, true);
+    let (scale, temporal) = obj.inner().target_scale(width, height, true);
+    // A temporal scene depth surface is single-sampled, matching the scene
+    // target it is paired with (see `create_color_target`).
+    let multi_sample = if temporal {
+        SurfaceMultiSample::NONE
+    } else {
+        multi_sample
+    };
     let (render_width, render_height) = scale.size((width, height));
     let mut params = CreateDepthTextureParams {
         device_handle,
@@ -11437,6 +11524,8 @@ extern "system" fn device_clear(
     if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
         dev.open_depth_span();
     }
+    // The first-person depth clear keeps the world's depth first, copied before this clear's op.
+    dev.snapshot_world_depth_for_clear(flags);
 
     // Clear also honours D3DRS_SCISSORTESTENABLE: when on, every cleared
     // region is additionally clipped to the device scissor rect, and an empty
@@ -11538,8 +11627,13 @@ extern "system" fn device_clear(
     // D3D9 passes the stencil clear as a DWORD; the attachment is 8-bit.
     let stencil = stencil & mtld3d_core::depth_stencil_state::STENCIL_MASK_BITS;
     let depth_plane = (flags & D3DCLEAR_ZBUFFER != 0).then_some(z_bits);
-    let stencil_plane =
-        (flags & D3DCLEAR_STENCIL != 0 && dev.depth_stencil_has_stencil()).then_some(stencil);
+    // A scaled scene's depth clear also zeroes its stencil, so the reactive bit
+    // of last frame's skinned draws cannot survive into this one.
+    let stencil_plane = if dev.reactive_clears_stencil(flags) {
+        Some(0)
+    } else {
+        (flags & D3DCLEAR_STENCIL != 0 && dev.depth_stencil_has_stencil()).then_some(stencil)
+    };
     match (regions, depth_plane, stencil_plane) {
         (_, None, None) => {}
         // Explicit regions (or the scissor) bound the depth/stencil clear
@@ -13546,6 +13640,9 @@ fn propagate_const_delta(
 /// Clean draws retain the native encoder's current snapshot. Dirty draws emit
 /// only the changed fields, then the following Draw consumes the native state.
 fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
+    // Temporal settings and the reactive mask come first: they may mark the
+    // render states dirty, and the snapshot below reads the dirty set.
+    obj.inner().sync_temporal_draw();
     let dirty = obj.inner().snapshot_dirty;
     if dirty.is_empty() {
         // A draw with the same state as its predecessor still gets its dump
@@ -13727,7 +13824,13 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
             ],
         };
 
-        let depth_stencil_state = mtld3d_core::depth_stencil_state::snapshot_from_state(rs);
+        let mut depth_stencil_state = mtld3d_core::depth_stencil_state::snapshot_from_state(rs);
+        // A skinned draw into the scaled scene writes the reactive bit, whatever the game's stencil
+        // state says. The game's own render states are left as they are.
+        let reactive_mask = dev.temporal.reactive_mask();
+        if reactive_mask {
+            depth_stencil_state.apply_reactive_mask();
+        }
         let mut depth_scissor = DepthScissorFlags::empty();
         depth_scissor.set(
             DepthScissorFlags::DEPTH_ENABLE,
@@ -13773,7 +13876,11 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
             blend_factor: rs[D3DRS_BLENDFACTOR as usize],
             depth_bias: rs[D3DRS_DEPTHBIAS as usize],
             slope_scale_depth_bias: rs[D3DRS_SLOPESCALEDEPTHBIAS as usize],
-            stencil_ref: rs[D3DRS_STENCILREF as usize],
+            stencil_ref: if reactive_mask {
+                mtld3d_core::temporal::REACTIVE_STENCIL_VALUE
+            } else {
+                rs[D3DRS_STENCILREF as usize]
+            },
             sample_mask: mtld3d_core::multisample::effective_sample_mask(
                 rs[D3DRS_MULTISAMPLEMASK as usize],
                 rt0_multi_sample.sample_count,
@@ -14434,8 +14541,11 @@ fn snapshot_stage_bindings(
         // translation and the explicit-LOD rows read it from the copy's spare
         // slot; LOD 0 (the common case) leaves both as the state alone.
         sampler_state[TEXTURE_LOD_SLOT] = tex.inner().lod();
+        let texture_id = dev
+            .maybe_upscale_scaled_texture(tex)
+            .unwrap_or_else(|| tex.texture_id());
         packed[out_idx].write(StageBinding {
-            texture_id: tex.texture_id(),
+            texture_id,
             sampler_state,
         });
         out_idx += 1;

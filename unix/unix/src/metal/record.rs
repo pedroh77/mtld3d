@@ -32,6 +32,7 @@ use super::{
     handle::ReleaseRetain,
     presenter::{PresentState, Presented},
     transient::UploadRing,
+    temporal::TemporalUpscalerCache,
     upscale::UpscaleCache,
 };
 
@@ -140,6 +141,7 @@ pub struct DeviceRecord {
     present: PresentState,
     presented: Presented,
     upscale: UpscaleCache,
+    temporal: TemporalUpscalerCache,
     pending: PendingCmdBufs,
     /// The chunks inline indices and oversized inline vertices ride to the GPU.
     ///
@@ -176,6 +178,7 @@ impl DeviceRecord {
             present: PresentState::new(gate, present_debug),
             presented: Presented::new(),
             upscale: UpscaleCache::new(),
+            temporal: TemporalUpscalerCache::new(),
             pending: PendingCmdBufs::new(),
             upload_ring: Mutex::new(UploadRing::default()),
             depth_planes: Mutex::new(PlanePool::default()),
@@ -202,6 +205,11 @@ impl DeviceRecord {
     /// The device's `MetalFX` scalers and scratch targets.
     pub const fn upscale(&self) -> &UpscaleCache {
         &self.upscale
+    }
+
+    /// The device's mid-frame `MetalFX` temporal upscaler and compute intermediates.
+    pub const fn temporal(&self) -> &TemporalUpscalerCache {
+        &self.temporal
     }
 
     /// The device's in-flight command buffers, by counter and sequence.

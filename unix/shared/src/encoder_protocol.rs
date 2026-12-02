@@ -62,6 +62,8 @@ pub enum EncoderOpcode {
     SetGamma = 47,
     UpdateColorRegion = 48,
     DestroyBuffer = 49,
+    SetTemporalDraw = 50,
+    TemporalUpscaleScene = 51,
 }
 
 /// How far a frame submission waits on the native pipeline.

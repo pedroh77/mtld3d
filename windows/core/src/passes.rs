@@ -312,9 +312,10 @@ const FRESH_BLEND_COLOR: u32 = 0x0000_0000;
 /// cache leaves out a command that would set the value a fresh encoder
 /// already holds (`LastBoundCache::reset`). Bindings are not on the list: the
 /// cache starts every binding unset, so a draw binds everything it reads.
-const JOIN_STATES: [CommandType; 10] = [
+const JOIN_STATES: [CommandType; 11] = [
     CommandType::SetRenderPipelineState,
     CommandType::SetViewport,
+    CommandType::SetViewportJitter,
     CommandType::SetDepthStencilState,
     CommandType::SetCullMode,
     CommandType::SetScissorRect,
@@ -908,6 +909,8 @@ pub struct Pass {
     /// stencil plane.
     stencil_store: StoreAction,
     viewport: (u32, u32, u32, u32),
+    /// The viewport jitter (`f32` bits) the pass's commands have set so far, zero at open.
+    viewport_jitter: [u32; 2],
     commands: Vec<Command>,
     /// Blits replayed inside an `MTLBlitCommandEncoder` *before* this pass's render encoder begins.
     ///
@@ -1705,6 +1708,8 @@ pub struct PassState {
     /// weapon) override these.
     viewport_min_z: f32,
     viewport_max_z: f32,
+    /// The sub-pixel viewport origin offset (`f32` bits) the scaled scene's draws take.
+    viewport_jitter: [u32; 2],
     /// The viewport last *emitted* onto the open pass's encoder.
     ///
     /// Held as `(x, y, w, h, min_z_bits, max_z_bits)` (z-range kept as
@@ -2000,6 +2005,7 @@ impl PassState {
             viewport_height: 0,
             viewport_min_z: 0.0,
             viewport_max_z: 1.0,
+            viewport_jitter: [0, 0],
             last_emitted_viewport: None,
             pending_leading_blits: Vec::new(),
             seen_color_rts: FxHashSet::with_capacity_and_hasher(4, FxBuildHasher),
@@ -3925,6 +3931,7 @@ impl PassState {
             depth_store: StoreAction::Store,
             stencil_store: StoreAction::Store,
             viewport: (vpx, vpy, vpw, vph),
+            viewport_jitter: [0, 0],
             commands,
             leading_blits,
             has_counting_visibility: false,
@@ -3959,6 +3966,13 @@ impl PassState {
             self.viewport_min_z,
             self.viewport_max_z,
         ));
+        if self.viewport_jitter != [0, 0] {
+            pass.commands.push(Command::set_viewport_jitter(
+                f32::from_bits(self.viewport_jitter[0]),
+                f32::from_bits(self.viewport_jitter[1]),
+            ));
+            pass.viewport_jitter = self.viewport_jitter;
+        }
         // Seed the dedup with the viewport just emitted as this encoder's
         // first command, so a mid-pass `set_viewport` with the same value
         // (games re-set an unchanged viewport every frame) is skipped.
@@ -4052,6 +4066,7 @@ impl PassState {
         cmds.push(Command::set_viewport(x, y, w, h, 0.0, 1.0));
         cmds.extend_from_slice(commands);
         let pass = Pass {
+            viewport_jitter: [0, 0],
             color_texture: target.texture,
             // The quad writes the expanded texels bit-exactly, so the pass
             // never renders through the sRGB twin.
@@ -4299,6 +4314,7 @@ impl PassState {
             depth_store: StoreAction::Store,
             stencil_store: StoreAction::Store,
             viewport: (0, 0, width, height),
+            viewport_jitter: [0, 0],
             commands,
             leading_blits: core::mem::take(&mut self.pending_leading_blits),
             has_counting_visibility: false,
@@ -5193,6 +5209,36 @@ impl PassState {
         self.viewport_max_z = max_z;
         let rect = self.effective_viewport();
         self.emit_viewport_if_changed(rect, min_z, max_z);
+    }
+
+    /// Set the sub-pixel origin offset of the viewports from now on, in render pixels.
+    ///
+    /// The scaled scene's jittered draws set it; every other draw sets zero. The
+    /// offset is added to the origin of each viewport the pass sets, so a change
+    /// reaches the viewport already set, and the encoder emits it only when it
+    /// differs from what the open pass holds.
+    pub fn set_viewport_jitter(&mut self, x: f32, y: f32) {
+        let bits = [x.to_bits(), y.to_bits()];
+        if self.viewport_jitter == bits {
+            return;
+        }
+        self.viewport_jitter = bits;
+        if !self.current_pass_closed
+            && let Some(pass) = self.passes.last_mut()
+            && pass.viewport_jitter != bits
+        {
+            pass.commands.push(Command::set_viewport_jitter(x, y));
+            pass.viewport_jitter = bits;
+        }
+    }
+
+    /// The viewport jitter the draws from now on take.
+    #[must_use]
+    pub fn viewport_jitter(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.viewport_jitter[0]),
+            f32::from_bits(self.viewport_jitter[1]),
+        )
     }
 
     /// Push `setViewport` onto the open pass unless the encoder already holds it.
@@ -6707,6 +6753,7 @@ fn sets_fresh_value(cmd: &Command) -> bool {
         Command::set_triangle_fill_mode(TriangleFillMode::Fill),
         Command::set_depth_bias(0.0, 0.0),
         Command::set_stencil_reference(0),
+        Command::set_viewport_jitter(0.0, 0.0),
         fresh_blend_color_command(),
     ];
     fresh.iter().any(|value| same_command(cmd, value))
@@ -6734,6 +6781,7 @@ fn fresh_state_command(last: &Command) -> Option<Command> {
         }
         CommandType::SetDepthBias => Some(Command::set_depth_bias(0.0, 0.0)),
         CommandType::SetStencilReference => Some(Command::set_stencil_reference(0)),
+        CommandType::SetViewportJitter => Some(Command::set_viewport_jitter(0.0, 0.0)),
         CommandType::SetBlendColor => Some(fresh_blend_color_command()),
         CommandType::SetVisibilityResultMode => Some(Command::set_visibility_result_mode(
             VisibilityResultMode::Disabled,

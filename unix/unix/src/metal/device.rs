@@ -265,6 +265,7 @@ pub fn destroy_command_queue(
     // MetalFX scalers go after the fence, which is what proves no command
     // buffer of this queue still touches them, and before the queue itself.
     super::upscale::retire(device_record.upscale());
+    device_record.temporal().retire();
 
     // The PE side has flushed the GPU and is dropping its only copy of each
     // handle, so the canonical retain transferred at creation time is now

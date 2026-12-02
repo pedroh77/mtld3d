@@ -24,10 +24,9 @@
 //! scale, format and sample count are fixed while it is bound.
 
 use mtld3d_core::{
-    depth_plane::{DepthSurface, DepthTexture, Pairing, PassTargets, pairing},
+    depth_plane::{DepthSurface, DepthTexture, Pairing, PassTargets, PlaneGrid, pairing},
     depth_stencil_state::draw_reads_or_writes,
     format::{is_null_render_target, map_d3d_depth_format},
-    render_scale::RenderScale,
 };
 use mtld3d_shared::{CreateDepthTextureParams, MetalHandle, mtl_handle::MTLTextureKind};
 
@@ -121,10 +120,10 @@ impl DeviceInner {
             self.depth_plane.note_targets(None);
             return;
         };
-        let logical_size = surface.logical_size;
+        let plane_grid = surface.plane_grid;
         let has_stencil = surface.has_stencil();
         let Some(transfer) = self.depth_plane.open(surface) else {
-            let (width, height) = logical_size;
+            let (width, height) = plane_grid.logical_size;
             mtld3d_shared::log_once_warn!(
                 target: LOG_TARGET,
                 "depth plane: no span opened over a {width}x{height} depth surface whose plane is \
@@ -138,7 +137,7 @@ impl DeviceInner {
         }
         self.push_control(ResolveDepthSurfaceOp { transfer });
         self.push_depth_binding_op(
-            DepthBinding::Eager(plane, logical_size, RenderScale::IDENTITY),
+            DepthBinding::Eager(plane, plane_grid.texture_size(), plane_grid.scale),
             false,
             has_stencil,
             1,
@@ -170,7 +169,7 @@ impl DeviceInner {
     /// Close the open span and retire the plane, for `Reset` and the device's release.
     pub fn release_depth_plane(&mut self) {
         self.close_depth_span();
-        if let Some(plane) = self.depth_plane.take_plane() {
+        for plane in self.depth_plane.take_planes() {
             self.retire_depth_target(plane);
         }
     }
@@ -180,24 +179,33 @@ impl DeviceInner {
         self.depth_plane.abandon_span();
     }
 
-    /// The depth surface a pass would pair with an unscaled render target 0 on another grid.
+    /// The depth surface a pass pairs with render target 0 on another grid, and the plane it takes.
     ///
     /// `None` for every pairing on one grid. The transfer addresses one 2D
     /// slice and cannot write a multisampled surface, so a face of a cube
     /// depth texture and a multisampled surface keep the pass on one grid, as
-    /// does a scaled render target 0 over a depth surface at another scale
-    /// (unscaled, or scaled for another back-buffer size), which has no plane
-    /// at all; each is warned once. Only a device with
-    /// `DeviceFlags::SCALED_SURFACES` set reaches this.
+    /// does a render target 0 over a depth surface whose plane would be
+    /// multisampled; each is warned once. An unscaled render target 0 over a
+    /// scaled surface takes the unscaled plane of the surface's reported size.
+    /// A scaled render target 0 over a surface at another scale (unscaled, or
+    /// scaled for another back-buffer size) takes a twin at render target 0's
+    /// own grid. Only a device with `DeviceFlags::SCALED_SURFACES` set reaches this.
     fn mixed_depth_surface(&self) -> Option<DepthSurface> {
         let rt0 = self.bound_rt.render_target(0);
-        let (rt0_scale, rt0_is_null, rt0_samples) = if rt0.is_null() {
-            (self.render_scale, false, self.backbuffer_sample_count)
+        let (rt0_logical, rt0_scale, rt0_is_null, rt0_samples) = if rt0.is_null() {
+            (
+                (self.backbuffer_width, self.backbuffer_height),
+                self.render_scale,
+                false,
+                self.backbuffer_sample_count,
+            )
         } else {
             // SAFETY: a bound render target is kept live by its binding.
             let rt0 = unsafe { &*rt0 };
+            let (logical, scale) = rt0.reported_extent();
             (
-                rt0.reported_extent().1,
+                logical,
+                scale,
                 is_null_render_target(rt0.reported_format()),
                 rt0.multi_sample().sample_count,
             )
@@ -218,40 +226,13 @@ impl DeviceInner {
                     logical_size,
                     format: map_d3d_depth_format(self.depth_stencil_format)?,
                     scale,
+                    plane_grid: PlaneGrid::unscaled(logical_size),
                 },
                 false,
                 self.backbuffer_sample_count,
             )
         } else {
-            // SAFETY: a bound depth surface is kept live by its binding.
-            let depth = unsafe { &*depth };
-            let (logical_size, scale) = depth.reported_extent();
-            // A level of a depth texture is named by the texture's info, and
-            // its Metal extent is the Metal level's, as its binding takes it.
-            let (texture, texture_size) = depth.depth_texture_info().map_or_else(
-                || {
-                    (
-                        DepthTexture::Surface(depth.metal_depth_handle()),
-                        scale.size(logical_size),
-                    )
-                },
-                |info| {
-                    let level = info.rasterized_level(depth.mip_level());
-                    let size = ((info.width >> level).max(1), (info.height >> level).max(1));
-                    (DepthTexture::Level(info, depth.mip_level()), size)
-                },
-            );
-            (
-                DepthSurface {
-                    texture,
-                    texture_size,
-                    logical_size,
-                    format: map_d3d_depth_format(depth.depth_attachment_format())?,
-                    scale,
-                },
-                depth.cube_face().is_some(),
-                depth.multi_sample().sample_count,
-            )
+            self.explicit_depth_surface()?
         };
         let targets = PassTargets {
             rt0_scale,
@@ -284,16 +265,75 @@ impl DeviceInner {
                 );
                 None
             }
-            Pairing::Unserved => {
+            Pairing::Unserved if cube_face || depth_samples > 1 => {
                 mtld3d_shared::log_once_warn!(
                     target: LOG_TARGET,
-                    "a pass through a scaled render target over a depth surface at another scale \
-                     (unscaled, or scaled for another back-buffer size) draws into the surface on \
-                     the target's grid: its depth lands off the reported pixels"
+                    "a pass through a scaled render target over a {} depth surface at another \
+                     scale draws into the surface on the target's grid: its depth lands off the \
+                     reported pixels",
+                    if cube_face { "face of a cube" } else { "multisampled" }
                 );
                 None
             }
+            Pairing::Unserved => {
+                // A twin: the plane takes render target 0's grid and the surface's format, so the
+                // pass's depth and colour share one raster. Only a surface that is not a cube
+                // face or multisampled gets one.
+                let surface = DepthSurface {
+                    plane_grid: PlaneGrid {
+                        logical_size: rt0_logical,
+                        scale: rt0_scale,
+                    },
+                    ..surface
+                };
+                match surface.texture {
+                    DepthTexture::Surface(handle) if handle.is_null() => None,
+                    DepthTexture::Surface(_) | DepthTexture::Level(..) => Some(surface),
+                }
+            }
         }
+    }
+
+    /// The bound depth surface as a depth plane's source.
+    ///
+    /// With whether it is a cube face, and its sample count.
+    ///
+    /// `None` when no depth surface is bound or its format has no depth plane.
+    pub fn explicit_depth_surface(&self) -> Option<(DepthSurface, bool, u8)> {
+        let depth = self.bound_rt.depth_stencil();
+        if depth.is_null() {
+            return None;
+        }
+        // SAFETY: a bound depth surface is kept live by its binding.
+        let depth = unsafe { &*depth };
+        let (logical_size, scale) = depth.reported_extent();
+        // A level of a depth texture is named by the texture's info, and
+        // its Metal extent is the Metal level's, as its binding takes it.
+        let (texture, texture_size) = depth.depth_texture_info().map_or_else(
+            || {
+                (
+                    DepthTexture::Surface(depth.metal_depth_handle()),
+                    scale.size(logical_size),
+                )
+            },
+            |info| {
+                let level = info.rasterized_level(depth.mip_level());
+                let size = ((info.width >> level).max(1), (info.height >> level).max(1));
+                (DepthTexture::Level(info, depth.mip_level()), size)
+            },
+        );
+        Some((
+            DepthSurface {
+                texture,
+                texture_size,
+                logical_size,
+                format: map_d3d_depth_format(depth.depth_attachment_format())?,
+                scale,
+                plane_grid: PlaneGrid::unscaled(logical_size),
+            },
+            depth.cube_face().is_some(),
+            depth.multi_sample().sample_count,
+        ))
     }
 
     /// Allocate a plane for `surface`, retiring the one of another size or format it replaces.
@@ -307,7 +347,7 @@ impl DeviceInner {
         if self.depth_plane.refused_for(surface) {
             return None;
         }
-        let (width, height) = surface.logical_size;
+        let (width, height) = surface.plane_grid.texture_size();
         let mut params = CreateDepthTextureParams {
             device_handle: self.device_handle,
             width,
@@ -321,7 +361,7 @@ impl DeviceInner {
             mtld3d_shared::log_once_warn!(
                 target: LOG_TARGET,
                 "depth plane: CreateDepthTexture({width}x{height}) failed (status={status:#x}) → \
-                 the pass draws into the scaled depth surface"
+                 the pass draws into the depth surface"
             );
             self.depth_plane.note_refused(surface);
             return None;

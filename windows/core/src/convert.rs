@@ -1446,6 +1446,8 @@ pub struct PackedVertexDecl {
     pub stream_mask: u16,
     /// [`rhw_passthrough`] of the elements, built once here rather than on every layout rebuild.
     pub passthrough: [u8; MAX_LINKED_INPUTS],
+    /// Whether an element on a stream below 16 carries bone weights or indices.
+    pub has_bones: bool,
 }
 
 /// Validate + pack the raw element slice a game passes to `CreateVertexDeclaration`.
@@ -1465,11 +1467,25 @@ pub fn pack_vertex_decl(elements: &[D3DVERTEXELEMENT9]) -> Option<PackedVertexDe
         .filter(|e| u32::from(e.stream) < MAX_STREAMS)
         .fold(0u16, |m, e| m | (1 << e.stream));
     let passthrough = rhw_passthrough(&packed[..end_pos]);
+    let has_bones = has_bone_elements(&packed[..end_pos]);
     Some(PackedVertexDecl {
         elements_with_end: packed,
         hash,
         stream_mask,
         passthrough,
+        has_bones,
+    })
+}
+
+/// Whether `elements` carry skinning data.
+///
+/// That is a blend-weight or blend-index element on a stream below 16. Skinned
+/// characters are the draws the reactive temporal mask marks.
+#[must_use]
+pub fn has_bone_elements(elements: &[D3DVERTEXELEMENT9]) -> bool {
+    elements.iter().any(|e| {
+        u32::from(e.stream) < MAX_STREAMS
+            && (e.usage == D3DDECLUSAGE_BLENDWEIGHT || e.usage == D3DDECLUSAGE_BLENDINDICES)
     })
 }
 

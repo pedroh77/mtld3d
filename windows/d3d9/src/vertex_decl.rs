@@ -52,6 +52,8 @@ pub struct VertexDeclInner {
     passthrough: [u8; MAX_LINKED_INPUTS],
     /// The FVF `SetFVF` built this declaration for, 0 for one the game created.
     fvf: u32,
+    /// Some element carries bone weights or indices (see `convert::has_bone_elements`).
+    has_bones: bool,
 }
 
 impl VertexDeclInner {
@@ -87,6 +89,11 @@ impl VertexDeclInner {
     pub const fn fvf(&self) -> u32 {
         self.fvf
     }
+
+    /// Whether the declaration describes skinned vertices: blend weights or blend indices.
+    pub const fn has_bones(&self) -> bool {
+        self.has_bones
+    }
 }
 
 pub struct VertexDeclCreateInfo<'a> {
@@ -109,6 +116,7 @@ impl Direct3DVertexDeclaration9 {
             stream_mask: packed.stream_mask,
             passthrough: packed.passthrough,
             fvf: info.fvf,
+            has_bones: packed.has_bones,
         }));
         Some(Self {
             vtbl: &raw const DIRECT3D_VERTEX_DECLARATION9_VTBL,

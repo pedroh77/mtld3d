@@ -1912,13 +1912,29 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
     // none: at the panel's pixels present is a 1:1 copy into the capped
     // drawable. The attach above reported the window's own screen, so the
     // first back buffer is sized against it.
-    let mut back_buffer_scale = mtld3d_core::render_scale::BackBufferScale::new(
-        resolve_render_scale(
-            layer_params.metalfx_available != 0,
-            cfg.render_scale_percent,
-        ),
-        cfg.render_panel_fit,
+    //
+    // Temporal upscaling (MetalFX Temporal) takes the scene-only path instead:
+    // the back buffer stays at its full native size, physical == logical, and
+    // only the targets sized to the scene are rasterized at the temporal scale
+    // (`temporal_scene_scale`, see `DeviceInner::target_scale`). Its panel fit
+    // would shrink the back buffer too, so it is off there.
+    let temporal_scene_scale = mtld3d_core::temporal::scene_only_scale(
+        &mtld3d_core::temporal::temporal_config(),
+        layer_params.metalfx_available != 0,
     );
+    let (user_scale, panel_fit) = if temporal_scene_scale.is_some() {
+        (mtld3d_core::render_scale::RenderScale::IDENTITY, false)
+    } else {
+        (
+            resolve_render_scale(
+                layer_params.metalfx_available != 0,
+                cfg.render_scale_percent,
+            ),
+            cfg.render_panel_fit,
+        )
+    };
+    let mut back_buffer_scale =
+        mtld3d_core::render_scale::BackBufferScale::new(user_scale, panel_fit);
     adopt_attached_screen(&mut back_buffer_scale, &layer_params);
     let back_buffer = (pp.back_buffer_width, pp.back_buffer_height);
     let render_scale = back_buffer_scale.for_back_buffer(back_buffer);
@@ -1928,6 +1944,15 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
         back_buffer,
         (render_width, render_height),
     );
+    if let Some(scene) = temporal_scene_scale {
+        info!(
+            target: LOG_TARGET,
+            "temporal upscale: scene-only render at {:.0}% (back buffer {}x{} stays native)",
+            scene.factor() * 100.0,
+            pp.back_buffer_width,
+            pp.back_buffer_height,
+        );
+    }
 
     // The swap chain's multisample type applies to the back buffer and to the
     // auto depth-stencil surface alike; the two attachments have to agree for
@@ -2044,6 +2069,7 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
         backbuffer_height: pp.back_buffer_height,
         render_scale,
         back_buffer_scale,
+        temporal_scene_scale,
         encoder,
         current_frame: FrameData::new(&FrameInit {
             device_handle: cq_params.device_handle,

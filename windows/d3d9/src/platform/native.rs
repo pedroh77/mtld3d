@@ -61,6 +61,34 @@ pub extern "C" fn mtld3d_set_depth_capture_enabled(enabled: i32) {
     mtld3d_unix::set_depth_capture_enabled(enabled != 0);
 }
 
+/// Store the temporal upscaling config, or restore the defaults when `cfg` is null.
+///
+/// # Safety
+///
+/// `cfg` is null or points at a live `Mtld3dTemporalConfig` for the duration of the call.
+#[unsafe(export_name = "mtld3d_set_temporal_config")]
+pub unsafe extern "C" fn mtld3d_set_temporal_config(
+    cfg: *const mtld3d_core::temporal::Mtld3dTemporalConfig,
+) {
+    // SAFETY: the caller's contract: null or a live config.
+    let cfg = unsafe { cfg.as_ref() }.copied();
+    mtld3d_core::temporal::set_temporal_config(cfg);
+}
+
+/// Register or clear the host's scene-camera provider.
+#[unsafe(export_name = "mtld3d_set_camera_provider")]
+pub extern "C" fn mtld3d_set_camera_provider(
+    cb: Option<mtld3d_core::temporal::Mtld3dCameraProviderFn>,
+) {
+    mtld3d_core::temporal::set_camera_provider(cb);
+}
+
+/// Whether the scene CAS pass is running this frame (non-zero) or not (zero).
+#[unsafe(export_name = "mtld3d_get_scene_cas_active")]
+pub extern "C" fn mtld3d_get_scene_cas_active() -> i32 {
+    i32::from(mtld3d_core::temporal::scene_cas_active())
+}
+
 /// The scene depth texture (a borrowed `MTLTexture`) of the present the phase-0 hook is handling.
 ///
 /// Null outside that hook call, and when the present carries no captured depth.

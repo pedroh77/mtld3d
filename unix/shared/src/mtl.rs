@@ -830,6 +830,7 @@ bitflags! {
     pub struct TextureUsage: u32 {
         const RENDER_TARGET = 1 << 0;
         const DEPTH_STENCIL = 1 << 1;
+        const SHADER_WRITE = 1 << 2;
     }
 }
 

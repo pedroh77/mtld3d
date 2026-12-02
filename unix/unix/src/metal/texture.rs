@@ -423,7 +423,11 @@ pub fn create_depth_texture(
             false,
         )
     };
-    desc.setUsage(MTLTextureUsage::RenderTarget);
+    let mut usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+    if mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
+        usage |= MTLTextureUsage::PixelFormatView;
+    }
+    desc.setUsage(usage);
     if sample_count > 1 {
         desc.setTextureType(MTLTextureType::Type2DMultisample);
         // SAFETY: objc2 typed binding; the count was validated against
@@ -968,7 +972,14 @@ pub fn create_texture(
     let is_render_target = desc
         .usage_flags
         .intersects(TextureUsage::RENDER_TARGET | TextureUsage::DEPTH_STENCIL);
-    tex_desc.setUsage(texture_usage(is_render_target));
+    let mut usage = texture_usage(is_render_target);
+    if !is_depth && desc.usage_flags.contains(TextureUsage::SHADER_WRITE) {
+        usage |= MTLTextureUsage::ShaderWrite;
+    }
+    if is_depth && mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
+        usage |= MTLTextureUsage::PixelFormatView;
+    }
+    tex_desc.setUsage(usage);
 
     // Depth textures must live in private storage on Apple Silicon, regardless
     // of what the PE side requested (CPU upload of a depth texture is meaningless).

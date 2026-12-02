@@ -365,3 +365,21 @@ fn triangle_fill_mode_round_trips_through_the_wire_command() {
         assert!(!command.is_draw());
     }
 }
+
+#[test]
+fn set_viewport_jitter_carries_both_offsets_as_f32_bits() {
+    let cmd = Command::set_viewport_jitter(-0.4375, 0.25);
+    assert_eq!(cmd.cmd, CommandType::SetViewportJitter as u32);
+    assert_eq!(
+        f32::from_bits(u32::try_from(cmd.param_b).expect("f32 bits fit u32")),
+        -0.4375
+    );
+    assert_eq!(
+        f32::from_bits(u32::try_from(cmd.param_c).expect("f32 bits fit u32")),
+        0.25
+    );
+    assert_eq!(
+        CommandType::from_repr(28),
+        Some(CommandType::SetViewportJitter)
+    );
+}

@@ -85,7 +85,7 @@ objc2-metal = { version = "0.3", features = [
     "MTLTypes",
     "MTLVertexDescriptor",
 ] }
-objc2-metal-fx = { version = "0.3", features = ["MTLFXSpatialScaler"] }
+objc2-metal-fx = { version = "0.3", features = ["MTLFXSpatialScaler", "MTLFXTemporalScaler"] }
 objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CATransaction", "objc2-metal"] }
 rustc-hash = "2"
 # The global allocator of the native dylib, with the `build_cc` configuration

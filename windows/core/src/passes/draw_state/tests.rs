@@ -125,6 +125,11 @@ fn every_state_class_catches_a_changed_value() {
             Command::set_visibility_result_mode(VisibilityResultMode::Boolean, 16),
         ),
         (
+            "viewport jitter",
+            Command::set_viewport_jitter(0.25, 0.0),
+            Command::set_viewport_jitter(-0.25, 0.0),
+        ),
+        (
             "vertex buffers",
             Command::set_vertex_buffer(0x20, 0, 1),
             Command::set_vertex_buffer(0x20, 64, 1),

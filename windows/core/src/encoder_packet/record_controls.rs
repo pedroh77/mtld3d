@@ -16,8 +16,8 @@ use crate::{
         RectRecord, ResampledTargetRecord, ResolveDepthTextureRecord, ResolveDynamicDepthRecord,
         RetireColorRecord, SetVertexSamplerRecord, SetVertexTextureRecord, SetViewportRecord,
         SlotRecord, StageUploadRecord, StretchBlitRecord, SurfaceIdentityRecord, SurfaceRecord,
-        TextureRecord, TextureUploadRecord, UpdateColorRegionRecord, UploadColorRecord,
-        UploadResampledRecord,
+        TemporalDrawRecord, TemporalUpscaleRecord, TextureRecord, TextureUploadRecord,
+        UpdateColorRegionRecord, UploadColorRecord, UploadResampledRecord,
     },
     encoder_reply::{ReplyBool, ReplyU64},
     guest_pages::{GuestOwnedPageLease, GuestPageLease},
@@ -273,6 +273,71 @@ macro_rules! capture_control {
             fn into_rejected(self) -> Op { Op::$variant(self) }
         }
     };
+}
+capture_control!(
+    SetTemporalDrawOp,
+    SetTemporalDraw,
+    v,
+    recorder,
+    scratch,
+    tag,
+    {
+        capture_fixed!(
+            recorder,
+            scratch,
+            tag,
+            TemporalDrawRecord {
+                jitter_x: v.jitter_x,
+                jitter_y: v.jitter_y,
+                mip_bias: v.mip_bias,
+                reserved: 0
+            }
+        );
+    }
+);
+// The op stays boxed through capture, so a rejected frame's ledger does not grow with it either.
+impl CaptureControl for Box<crate::encoder_data::TemporalUpscaleSceneOp> {
+    fn capture(
+        self,
+        recorder: &mut FrameRecorder,
+        scratch: &mut ScratchArena,
+    ) -> Result<(), WireError> {
+        let v = &*self;
+        let tag = EncoderOpcode::TemporalUpscaleScene;
+        let result = (|| {
+            capture_fixed!(
+                recorder,
+                scratch,
+                tag,
+                TemporalUpscaleRecord {
+                    src_color_tex: v.src_color_tex,
+                    dst_color_tex: v.dst_color_tex,
+                    world_depth_tex: v.world_depth_tex,
+                    fp_depth_tex: v.fp_depth_tex,
+                    flags: v.flags,
+                    reactive_radius: v.reactive_radius,
+                    reactive_value: v.reactive_value,
+                    jitter_x: v.jitter_x,
+                    jitter_y: v.jitter_y,
+                    raw_jit_x: v.raw_jit_x,
+                    raw_jit_y: v.raw_jit_y,
+                    mv_sign: v.mv_sign,
+                    cas_sharpness: v.cas_sharpness,
+                    reproj_matrix: v.reproj_matrix,
+                    cam_params: v.cam_params
+                }
+            );
+            Ok(())
+        })();
+        if result.is_err() {
+            recorder.rejected_ops.push(self.into_rejected());
+        }
+        result
+    }
+
+    fn into_rejected(self) -> Op {
+        Op::TemporalUpscaleScene(self)
+    }
 }
 capture_control!(SetViewportOp, SetViewport, v, recorder, scratch, tag, {
     capture_fixed!(
