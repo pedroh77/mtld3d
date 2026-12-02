@@ -11523,8 +11523,15 @@ extern "system" fn device_clear(
     // scaled depth surface lands in the plane, in the target's own space.
     // A colour-only clear on the same mixed targets detaches the mismatched
     // depth surface so Metal does not clip the clear to the depth extent.
+    let scissor_on = dev.render_state(D3DRS_SCISSORTESTENABLE as usize) != 0;
     if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
-        dev.open_depth_span();
+        let clear_full_planes = (rects.is_null() && !scissor_on).then(|| {
+            let clears_z = flags & D3DCLEAR_ZBUFFER != 0;
+            let clears_s =
+                (flags & D3DCLEAR_STENCIL != 0) || dev.reactive_clears_stencil(flags);
+            (clears_z, clears_s)
+        });
+        dev.open_depth_span_for_clear(clear_full_planes);
     } else if flags & D3DCLEAR_TARGET != 0 {
         dev.detach_depth_for_color_clear();
     }
@@ -11535,7 +11542,6 @@ extern "system" fn device_clear(
     // region is additionally clipped to the device scissor rect, and an empty
     // scissor clears nothing. Resolved on the API thread; the encoder then
     // clips ∩ viewport.
-    let scissor_on = dev.render_state(D3DRS_SCISSORTESTENABLE as usize) != 0;
     let scissor = mtld3d_core::render_state::scissor_region(dev.scissor_rect());
 
     // D3D9 Clear's pRects/Count semantics, shared by every plane:

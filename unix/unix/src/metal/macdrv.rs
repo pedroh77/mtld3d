@@ -299,10 +299,11 @@ fn finish_attach(
     // Seed the screen pixel sizes at attach so sync_drawable_size caps the
     // drawable to the physical panel on the very first present (even when
     // color.hdr.enable = false and headroom refreshes do not run).
-    att.set_screen_pixels(&ScreenPixels {
+    let screen_pixels = ScreenPixels {
         panel: hint.panel,
         frame: hint.frame,
-    });
+    };
+    att.set_screen_pixels(&screen_pixels);
     // The screen attach found, so the device's word holds it before the
     // first resize; the display-follow pass republishes it on the main
     // thread when the window reaches another screen.
@@ -314,10 +315,12 @@ fn finish_attach(
         },
     );
     let min_present_duration = configure_metal_layer(
+        att.view() as *mut c_void,
         att.layer() as *mut c_void,
         device_handle.raw(),
         request.width,
         request.height,
+        &screen_pixels,
         &request.pacing,
         hint.panel_max_hz,
         LayerColorConfig {
@@ -1206,11 +1209,14 @@ fn view_screen_name(view: &objc2_app_kit::NSView, mtm: MainThreadMarker) -> Opti
 /// The throttle is [`min_present_duration`] of the panel under the window
 /// and the guest's pacing, in seconds; the caller stores it on the
 /// attachment record for the present site to consult.
+#[allow(clippy::too_many_arguments)]
 fn configure_metal_layer(
+    view: *mut c_void,
     layer: *mut c_void,
     device_handle: u64,
     width: u32,
     height: u32,
+    screen: &ScreenPixels,
     pacing: &PresentPacing,
     panel_max_hz: f64,
     color: LayerColorConfig,
@@ -1230,21 +1236,28 @@ fn configure_metal_layer(
     // guaranteed to return with the layer fully configured: subsequent
     // `submit_frame` calls on the encoder thread see committed state.
     //
-    // Raw pointers (`layer`, `device_handle`) are `!Send` in Rust but
+    // Raw pointers (`view`, `layer`, `device_handle`) are `!Send` in Rust but
     // libdispatch crosses the thread boundary by-value bit-for-bit;
     // they're safe to use on the main thread inside the closure
     // because the host retains the underlying Obj-C objects for the
-    // lifetime of the view. Cast the layer pointer through `u64` to
+    // lifetime of the view. Cast pointers through `u64` to
     // strip the `!Send` so the `move` closure compiles; reconstruct
     // on the main thread. Sound on a 64-bit host: pointers fit in `u64`
     // losslessly.
+    let view_addr = view as u64;
     let layer_addr = layer as u64;
+    let screen = ScreenPixels {
+        panel: screen.panel,
+        frame: screen.frame,
+    };
     run_on_main_thread_sync(move || {
         configure_metal_layer_inner(
+            view_addr as *mut c_void,
             layer_addr as *mut c_void,
             device_handle,
             width,
             height,
+            &screen,
             LayerColorRefs {
                 mode: color.mode,
                 color_space: color.color_space,
@@ -1258,10 +1271,12 @@ fn configure_metal_layer(
 }
 
 fn configure_metal_layer_inner(
+    view: *mut c_void,
     layer: *mut c_void,
     device_handle: u64,
     width: u32,
     height: u32,
+    screen: &ScreenPixels,
     color: LayerColorRefs<'_>,
 ) {
     use objc2_quartz_core::CAMetalLayer;
@@ -1284,6 +1299,11 @@ fn configure_metal_layer_inner(
     layer.setDevice(device.as_deref());
     let cs_label = apply_layer_color(&layer, color);
     apply_shared_settings(&layer);
+    // Apply the panel-capped drawable size right now on the main thread so the
+    // very first drawable (and any injected Metal overlay hook such as Steam
+    // Overlay) observes the final panel dimensions instead of resizing off-thread
+    // from the scaled Retina backing store on frame 1.
+    super::layer::sync_drawable_size(&layer, screen, Some((width, height)));
     crate::hud_state::show_row(&layer);
     //
     // Confirm the install. `colorspace` is the label the SDR/HDR
@@ -1299,9 +1319,79 @@ fn configure_metal_layer_inner(
         "present: pixelFormat={pf:?} wantsEDR={wants} colorspace={cs_label}",
     );
     log_layer_geometry(&layer, width, height);
+    #[cfg(native_d3d)]
+    if let Some(dev) = device.as_deref() {
+        prime_native_layer_on_main(view, &layer, dev);
+    }
+    #[cfg(not(native_d3d))]
+    let _ = view;
     // Keep `device_handle` alive via local — the original was a raw
     // pointer parameter; the local `device` retained it briefly.
     drop(device);
+}
+
+/// Present one black initial frame synchronously on the main thread when the native
+/// window is visible, so injected Metal overlay hooks (e.g. Steam's `CMetalRenderer`)
+/// initialize their window bounds on the main thread against the final panel-capped
+/// drawable size instead of racing off-thread on the presenter thread.
+#[cfg(native_d3d)]
+fn prime_native_layer_on_main(
+    view: *mut c_void,
+    layer: &objc2_quartz_core::CAMetalLayer,
+    device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+) {
+    use objc2_metal::{
+        MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+        MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction,
+    };
+    use objc2_quartz_core::CAMetalDrawable;
+
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: `view` is the retained NSView of this attachment, accessed on the main thread.
+    let Some(ns_view) = (unsafe { Retained::retain(view.cast::<NSView>()) }) else {
+        return;
+    };
+    let Some(window) = ns_view.window() else {
+        return;
+    };
+    if !window.isVisible() {
+        return;
+    }
+    let drawable_size = layer.drawableSize();
+    if drawable_size.width < 1.0 || drawable_size.height < 1.0 {
+        return;
+    }
+    let Some(queue) = device.newCommandQueue() else {
+        return;
+    };
+    let Some(drawable) = layer.nextDrawable() else {
+        return;
+    };
+    let Some(cmd) = queue.commandBuffer() else {
+        return;
+    };
+    let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+    // SAFETY: color attachment 0 always exists on a newly created render pass descriptor.
+    let color0 = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+    let tex = drawable.texture();
+    color0.setTexture(Some(&tex));
+    color0.setLoadAction(MTLLoadAction::Clear);
+    color0.setStoreAction(MTLStoreAction::Store);
+    color0.setClearColor(MTLClearColor {
+        red: 0.0,
+        green: 0.0,
+        blue: 0.0,
+        alpha: 1.0,
+    });
+    if let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&rpd) {
+        enc.endEncoding();
+    }
+    let drawable_obj = ProtocolObject::from_ref(&*drawable);
+    cmd.presentDrawable(drawable_obj);
+    cmd.commit();
+    cmd.waitUntilScheduled();
 }
 
 /// Report the layer's geometry, and warn when present will have to resample.
