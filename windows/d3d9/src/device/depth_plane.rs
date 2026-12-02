@@ -54,17 +54,19 @@ impl DeviceInner {
 
     /// Open a span ahead of a depth or stencil clear, if its pass is mixed.
     ///
-    /// The transfer into the plane and the plane's bind go into the frame
-    /// before the clear, so its pass opens on the plane. Gated like
-    /// [`Self::open_depth_span_for_draw`].
-    pub fn open_depth_span(&mut self) {
+    /// When `clear_full_planes` is `Some((clears_z, clears_s))` (a whole-target clear with
+    /// no explicit rects and scissor off) and the current viewport covers the plane's
+    /// logical extent while overwriting every active plane (`clears_z && (!has_stencil || clears_s)`),
+    /// the inbound depth transfer into the plane is skipped since the clear immediately
+    /// overwrites the whole plane.
+    pub fn open_depth_span_for_clear(&mut self, clear_full_planes: Option<(bool, bool)>) {
         if !self.flags.contains(DeviceFlags::SCALED_SURFACES)
             || self.depth_plane.rules_out_span()
             || self.classified_mixed_targets().is_none()
         {
             return;
         }
-        self.open_span_over_mixed_targets();
+        self.open_span_over_mixed_targets_inner(clear_full_planes);
     }
 
     /// Detach a mismatched depth surface ahead of a colour-only clear on mixed targets.
@@ -141,6 +143,10 @@ impl DeviceInner {
     /// as a pass the plane serves when read here, which means a writer of
     /// what the classification reads did not forget it.
     fn open_span_over_mixed_targets(&mut self) {
+        self.open_span_over_mixed_targets_inner(None);
+    }
+
+    fn open_span_over_mixed_targets_inner(&mut self, clear_full_planes: Option<(bool, bool)>) {
         let Some(surface) = self.mixed_depth_surface() else {
             mtld3d_shared::log_once_warn!(
                 target: LOG_TARGET,
@@ -162,6 +168,15 @@ impl DeviceInner {
         };
         let plane_grid = surface.plane_grid;
         let has_stencil = surface.has_stencil();
+        let skip_inbound = clear_full_planes.is_some_and(|(clears_z, clears_s)| {
+            let vp = self.viewport();
+            vp.x == 0
+                && vp.y == 0
+                && vp.width >= plane_grid.logical_size.0
+                && vp.height >= plane_grid.logical_size.1
+                && clears_z
+                && (!has_stencil || clears_s)
+        });
         let Some(transfer) = self.depth_plane.open(surface) else {
             let (width, height) = plane_grid.logical_size;
             mtld3d_shared::log_once_warn!(
@@ -173,9 +188,15 @@ impl DeviceInner {
             return;
         };
         if self.frame_dump.active {
-            self.frame_dump_event("depth plane: span opened");
+            self.frame_dump_event(if skip_inbound {
+                "depth plane: span opened (inbound skipped for full clear)"
+            } else {
+                "depth plane: span opened"
+            });
         }
-        self.push_control(ResolveDepthSurfaceOp { transfer });
+        if !skip_inbound {
+            self.push_control(ResolveDepthSurfaceOp { transfer });
+        }
         self.push_depth_binding_op(
             DepthBinding::Eager(plane, plane_grid.texture_size(), plane_grid.scale),
             false,

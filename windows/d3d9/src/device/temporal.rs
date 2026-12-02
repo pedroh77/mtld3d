@@ -86,11 +86,14 @@ impl DeviceInner {
         }
         // When drawing into the unscaled back buffer while a scaled scene texture is already
         // bound from an earlier call, make sure `snapshot_stage_bindings` runs so the mid-frame
-        // upscale trigger fires and substitutes the full-resolution output texture.
+        // upscale trigger fires and substitutes the full-resolution output texture. Only re-dirty
+        // when RT0/DS just changed or before this frame's upscale has fired, so steady-state HUD
+        // draws do not rebuild all 16 stage bindings on every draw call.
         if self.temporal_scene_scale.is_some()
+            && (self.snapshot_dirty.contains(SnapshotDirty::RT_DS)
+                || !self.temporal.upscaled_this_frame())
             && self.render_target0_scale().is_identity()
             && self.has_bound_scaled_pixel_texture()
-            && (!self.temporal.upscaled_this_frame() || !self.snapshot_dirty.contains(SnapshotDirty::STAGES))
         {
             self.mark_snapshot_dirty(SnapshotDirty::STAGES);
         }

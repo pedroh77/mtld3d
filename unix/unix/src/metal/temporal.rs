@@ -58,6 +58,17 @@ struct MotionCamUniforms {
     uint _pad0;
 };
 
+constant float2 kReactiveDirs[8] = {
+    float2( 1.0f,  0.0f),
+    float2( 0.70710678f,  0.70710678f),
+    float2( 0.0f,  1.0f),
+    float2(-0.70710678f,  0.70710678f),
+    float2(-1.0f,  0.0f),
+    float2(-0.70710678f, -0.70710678f),
+    float2( 0.0f, -1.0f),
+    float2( 0.70710678f, -0.70710678f),
+};
+
 static inline half compute_reactive_mask(
     texture2d<uint, access::read> stn,
     uint2 q,
@@ -72,11 +83,13 @@ static inline half compute_reactive_mask(
     int2 lim = int2(int(stn.get_width()) - 1, int(stn.get_height()) - 1);
     uint2 qc = uint2(clamp(qi, int2(0), lim));
     bool hit = (stn.read(qc).r & 0x80u) != 0;
-    for (int i = 0; i < 8 && !hit && rad > 0; i++) {
-        float a = float(i) * 0.7853981633974483f;
-        int2 off = int2(round(float2(cos(a), sin(a)) * float(rad)));
-        int2 s = clamp(qi + off, int2(0), lim);
-        hit = (stn.read(uint2(s)).r & 0x80u) != 0;
+    if (!hit && rad > 0) {
+        float frad = float(rad);
+        for (int i = 0; i < 8 && !hit; i++) {
+            int2 off = int2(round(kReactiveDirs[i] * frad));
+            int2 s = clamp(qi + off, int2(0), lim);
+            hit = (stn.read(uint2(s)).r & 0x80u) != 0;
+        }
     }
     return hit ? half(rval) : half(0.0h);
 }
@@ -350,6 +363,7 @@ struct CachedTemporalState {
     motion_tex: Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
     reactive_tex: Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
     cas_tex: Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    stencil_view: Option<(u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
     dummy_stencil: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     dummy_reactive: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
@@ -366,6 +380,7 @@ impl CachedTemporalState {
             motion_tex: None,
             reactive_tex: None,
             cas_tex: None,
+            stencil_view: None,
             dummy_stencil: None,
             dummy_reactive: None,
         }
@@ -377,6 +392,7 @@ impl CachedTemporalState {
         self.motion_tex = None;
         self.reactive_tex = None;
         self.cas_tex = None;
+        self.stencil_view = None;
         self.dummy_stencil = None;
         self.dummy_reactive = None;
     }
@@ -509,7 +525,15 @@ impl TemporalUpscalerCache {
                 && flags.contains(UpscaleFlags::HAS_STENCIL)
                 && dep.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
             {
-                dep.newTextureViewWithPixelFormat(MTLPixelFormat::X32_Stencil8)
+                if let Some((cached_handle, view)) = state.stencil_view.as_ref()
+                    && *cached_handle == step.world_depth_tex
+                {
+                    Some(view.clone())
+                } else {
+                    let created = dep.newTextureViewWithPixelFormat(MTLPixelFormat::X32_Stencil8);
+                    state.stencil_view = created.as_ref().map(|v| (step.world_depth_tex, v.clone()));
+                    created
+                }
             } else {
                 None
             };
@@ -897,13 +921,13 @@ fn encode_motion_compute(
     }
 
     let grid = MTLSize {
-        width: iw.div_ceil(8),
-        height: ih.div_ceil(8),
+        width: iw.div_ceil(16),
+        height: ih.div_ceil(16),
         depth: 1,
     };
     let tg = MTLSize {
-        width: 8,
-        height: 8,
+        width: 16,
+        height: 16,
         depth: 1,
     };
     compute.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
@@ -935,13 +959,13 @@ fn encode_cas_compute(
         );
     }
     let grid = MTLSize {
-        width: dst.width().div_ceil(8),
-        height: dst.height().div_ceil(8),
+        width: dst.width().div_ceil(16),
+        height: dst.height().div_ceil(16),
         depth: 1,
     };
     let tg = MTLSize {
-        width: 8,
-        height: 8,
+        width: 16,
+        height: 16,
         depth: 1,
     };
     compute.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
