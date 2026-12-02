@@ -36,6 +36,7 @@
 //! held, for one tick or one refresh booking, and takes nothing below it.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     io,
     path::PathBuf,
@@ -132,6 +133,8 @@ struct PresentFrame<'a> {
     seq: u64,
     /// The `nextDrawable` wait of this present, for the built-in pass's probe.
     drawable_wait_ns: u64,
+    /// The scene depth this frame's capture took, handed to phase `0` alone.
+    depth: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
 impl PresentFrame<'_> {
@@ -161,9 +164,15 @@ impl PresentFrame<'_> {
         userdata: *mut core::ffi::c_void,
     ) -> (bool, i32) {
         let device = self.cb.device();
+        let depth = self
+            .depth
+            .as_deref()
+            .map_or(core::ptr::null_mut(), hook_ptr);
         // SAFETY: every object passed is retained by the caller for the whole
-        // call, which is the hook's contract as [`PresentHookFn`] states it.
+        // call, which is the hook's contract as [`PresentHookFn`] states it,
+        // and the depth guard clears the slot when the call returns or unwinds.
         let answer = unsafe {
+            let _depth = PresentDepthGuard::install(depth);
             func(
                 0,
                 hook_ptr(&*device),
@@ -217,6 +226,60 @@ impl PresentFrame<'_> {
 /// An Objective-C object as the opaque pointer [`PresentHookFn`] takes for it.
 const fn hook_ptr(object: &impl Message) -> *mut core::ffi::c_void {
     core::ptr::from_ref(object).cast_mut().cast()
+}
+
+/// Whether the submit path captures the scene depth for the present hook.
+///
+/// Off by default: while it is off the submit path reads this flag once per
+/// frame and does nothing else.
+static DEPTH_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The scene depth texture of the present the phase-0 hook is handling.
+    ///
+    /// Null outside that call. Set and cleared on the presenter thread, which
+    /// is the thread that calls the hook.
+    static CURRENT_PRESENT_DEPTH: Cell<*mut core::ffi::c_void> =
+        const { Cell::new(core::ptr::null_mut()) };
+}
+
+/// Turn scene depth capture on or off for every device of the process.
+pub fn set_depth_capture_enabled(enabled: bool) {
+    DEPTH_CAPTURE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether scene depth capture is on.
+#[must_use]
+pub fn depth_capture_enabled() -> bool {
+    DEPTH_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// The scene depth texture (a retained `MTLTexture`) of the present being handled.
+///
+/// Non-null only inside the phase-0 present hook call, and only when the
+/// present carries a captured depth. Borrowed for that call: the hook must
+/// not release it.
+#[must_use]
+pub fn current_present_depth() -> *mut core::ffi::c_void {
+    CURRENT_PRESENT_DEPTH.with(Cell::get)
+}
+
+/// Holds [`CURRENT_PRESENT_DEPTH`] for one phase-0 hook call, clearing it on drop.
+///
+/// A drop guard, so a hook that panics still leaves the slot null.
+struct PresentDepthGuard;
+
+impl PresentDepthGuard {
+    fn install(depth: *mut core::ffi::c_void) -> Self {
+        CURRENT_PRESENT_DEPTH.with(|cell| cell.set(depth));
+        Self
+    }
+}
+
+impl Drop for PresentDepthGuard {
+    fn drop(&mut self) {
+        CURRENT_PRESENT_DEPTH.with(|cell| cell.set(core::ptr::null_mut()));
+    }
 }
 
 /// Slots a snapshot can copy into, per queue.
@@ -345,6 +408,10 @@ pub struct PresentPacket {
     view: usize,
     /// The frame-latency mark of a paced present, resolved when it is presented or dropped.
     mark: Option<PacedMark>,
+    /// The scene depth a depth capture took for this frame, NULL when none.
+    ///
+    /// Handed to the phase-0 present hook through [`current_present_depth`].
+    depth: MetalHandle<MTLTextureKind>,
     /// When the frame was ready to present: the submit thread built the packet.
     ///
     /// Before the submit waits for the previous present to commit, so a
@@ -381,6 +448,7 @@ impl PresentPacket {
             slot: None,
             view,
             mark: None,
+            depth: MetalHandle::NULL,
             ready_at: Instant::now(),
         }
     }
@@ -388,6 +456,19 @@ impl PresentPacket {
     /// Give the packet the frame-latency mark of its paced present.
     pub fn set_mark(&mut self, mark: Option<PacedMark>) {
         self.mark = mark;
+    }
+
+    /// Take ownership of one retain on the frame's scene depth, releasing the one it replaces.
+    pub fn set_depth(&mut self, depth: Retained<ProtocolObject<dyn MTLTexture>>) {
+        // SAFETY: `Retained::into_raw` transfers the retain into the handle,
+        // which the next `set_depth` or the packet's `Drop` releases.
+        let depth = unsafe { MetalHandle::<MTLTextureKind>::new(Retained::into_raw(depth) as u64) };
+        let previous = core::mem::replace(&mut self.depth, depth);
+        if !previous.is_null() {
+            // SAFETY: the previous handle held the retain `set_depth` or `new`
+            // took, and no copy of it is used again.
+            unsafe { previous.release_retain() };
+        }
     }
 }
 
@@ -399,6 +480,10 @@ impl Drop for PresentPacket {
         unsafe { self.source.release_retain() };
         // SAFETY: as above, for the layer.
         unsafe { self.layer.release_retain() };
+        if !self.depth.is_null() {
+            // SAFETY: as above, for the scene depth `set_depth` took.
+            unsafe { self.depth.release_retain() };
+        }
     }
 }
 
@@ -1169,6 +1254,14 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
         pop_and_drop(&mut inner, state);
         return true;
     };
+    let hook = load_present_hook();
+    // The packet's scene depth, which only a hook reads, retained for its call.
+    let depth = hook.and_then(|_| {
+        inner
+            .pending
+            .front()
+            .and_then(|packet| packet.depth.into_retained())
+    });
     let frame = PresentFrame {
         record,
         attachment: attachment.as_ref(),
@@ -1178,8 +1271,8 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
         source: &source,
         seq,
         drawable_wait_ns,
+        depth,
     };
-    let hook = load_present_hook();
     let (paced, hook_rc) = hook.map_or_else(
         || (frame.encode_builtin(), 0),
         |(func, userdata)| frame.run_phase0(queue, func, userdata),

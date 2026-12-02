@@ -22,7 +22,7 @@ use std::{
 
 use mtld3d_shared::{
     mtl::PresentDebugFlags,
-    mtl_handle::{MTLCommandQueueKind, MetalHandle},
+    mtl_handle::{MTLCommandQueueKind, MTLTextureKind, MetalHandle},
     record_handle::DeviceRecordHandle,
 };
 
@@ -36,6 +36,99 @@ use super::{
     transient::UploadRing,
     upscale::UpscaleCache,
 };
+
+/// Snapshot slots the scene depth capture rotates through.
+///
+/// One per frame the presenter can hold ahead of the frame being encoded, so
+/// frame N+1's copy never overwrites the depth frame N's present is sampling.
+pub const DEPTH_SNAPSHOT_SLOTS: usize = 3;
+
+/// The smallest width and height a scene depth can have.
+const SCENE_DEPTH_MIN_WIDTH: u32 = 320;
+const SCENE_DEPTH_MIN_HEIGHT: u32 = 200;
+
+/// Whether a depth texture of `width` x `height` can be the scene's depth.
+///
+/// It must be at least 320x200, and, when the frame presents from a
+/// `last_present_size` backbuffer, at least half its size on each axis with
+/// an aspect ratio within 0.75..=1.35 of the backbuffer's. That keeps square
+/// shadow maps (1024x1024, 2048x2048) on a 16:9 or 16:10 display from
+/// being taken for the scene.
+#[must_use]
+pub fn is_scene_depth_candidate(width: u32, height: u32, last_present_size: (u32, u32)) -> bool {
+    if width < SCENE_DEPTH_MIN_WIDTH || height < SCENE_DEPTH_MIN_HEIGHT {
+        return false;
+    }
+    let (present_width, present_height) = last_present_size;
+    if present_width == 0 || present_height == 0 {
+        return true;
+    }
+    if width < present_width / 2 || height < present_height / 2 {
+        return false;
+    }
+    let texture_aspect = f64::from(width) / f64::from(height);
+    let present_aspect = f64::from(present_width) / f64::from(present_height);
+    let ratio = texture_aspect / present_aspect;
+    (0.75..=1.35).contains(&ratio)
+}
+
+/// The scene depth capture's state, one per device.
+///
+/// Only the submit path touches it, under the device's lock, and only while
+/// [`super::presenter::depth_capture_enabled`] is on.
+pub struct DepthCapture {
+    /// The snapshot textures, private and sampleable, allocated when a copy needs them.
+    pub slots: [MetalHandle<MTLTextureKind>; DEPTH_SNAPSHOT_SLOTS],
+    /// The slot this frame's copy goes to; advances once per presented frame.
+    pub slot_index: usize,
+    /// Width and height of the last frame's present texture, `(0, 0)` before one.
+    pub last_present_size: (u32, u32),
+    /// Draw commands of the best snapshot taken so far this frame.
+    pub best_score: u64,
+    /// Whether `slots[slot_index]` holds this frame's snapshot.
+    pub has_snapshot: bool,
+    /// Raw handle of the eligible depth texture accumulating draws since the last clear.
+    pub active_depth_handle: u64,
+    /// Draw commands accumulated on `active_depth_handle` since the last clear.
+    pub active_draws: u64,
+}
+
+impl Default for DepthCapture {
+    fn default() -> Self {
+        Self {
+            slots: [MetalHandle::NULL; DEPTH_SNAPSHOT_SLOTS],
+            slot_index: 0,
+            last_present_size: (0, 0),
+            best_score: 0,
+            has_snapshot: false,
+            active_depth_handle: 0,
+            active_draws: 0,
+        }
+    }
+}
+
+impl DepthCapture {
+    /// Clear the per-frame accumulators, which name only the passes of one frame.
+    ///
+    /// Called at the start of every captured frame, so no raw depth handle
+    /// outlives the frame that encoded it.
+    pub const fn reset_frame(&mut self) {
+        self.best_score = 0;
+        self.has_snapshot = false;
+        self.active_depth_handle = 0;
+        self.active_draws = 0;
+    }
+}
+
+impl Drop for DepthCapture {
+    fn drop(&mut self) {
+        for slot in self.slots {
+            // SAFETY: each slot holds the retain its snapshot took; the packets
+            // and command buffers that read it hold their own.
+            unsafe { slot.release_retain() };
+        }
+    }
+}
 
 /// Everything one device owns on the unix side.
 pub struct DeviceRecord {
@@ -65,6 +158,8 @@ pub struct DeviceRecord {
     /// other fields are: a texture does not depend on the queue, and a
     /// command buffer that names one holds a retain of its own.
     shared_textures: SharedTextures,
+    /// The scene depth capture for the present hook, locked like the ring.
+    depth_capture: Mutex<DepthCapture>,
 }
 
 impl Drop for DeviceRecord {
@@ -101,6 +196,7 @@ impl DeviceRecord {
             depth_planes: Mutex::new(PlanePool::default()),
             gpu_time: GpuTime::new(),
             shared_textures: SharedTextures::new(),
+            depth_capture: Mutex::new(DepthCapture::default()),
         }))
     }
 
@@ -149,6 +245,13 @@ impl DeviceRecord {
     /// The device's depth-transfer planes, for the length of one submission.
     pub fn depth_planes(&self) -> MutexGuard<'_, PlanePool> {
         self.depth_planes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device's scene depth capture, for the length of one submission.
+    pub fn depth_capture(&self) -> MutexGuard<'_, DepthCapture> {
+        self.depth_capture
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -206,3 +309,6 @@ impl DeviceRecord {
         Some(unsafe { Arc::from_raw(handle.raw() as *const Self) })
     }
 }
+
+#[cfg(test)]
+mod tests;

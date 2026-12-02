@@ -141,6 +141,7 @@ fn a_resize_while_the_show_thread_waits_leaves_present_on_its_pace() {
         slot: None,
         view,
         mark: None,
+        depth: MetalHandle::NULL,
         ready_at: Instant::now(),
     });
     let started = AtomicBool::new(false);

@@ -136,6 +136,24 @@ pub extern "system" fn set_present_hook(
     mtld3d_unix::set_present_hook(cb, userdata);
 }
 
+/// `mtld3d_set_depth_capture_enabled`: turn the hook's scene depth capture on or off.
+///
+/// On (non-zero) costs the submit path the capture it describes; off is the
+/// default, where a frame's submit reads one atomic and does nothing else.
+#[unsafe(export_name = "mtld3d_set_depth_capture_enabled")]
+pub extern "system" fn set_depth_capture_enabled(enabled: i32) {
+    mtld3d_unix::set_depth_capture_enabled(enabled != 0);
+}
+
+/// `mtld3d_get_present_depth`: the scene depth of the present the phase-0 hook is handling.
+///
+/// A borrowed `MTLTexture`, null outside that hook call and when the present
+/// carries no captured depth. The hook must not release it.
+#[unsafe(export_name = "mtld3d_get_present_depth")]
+pub extern "system" fn get_present_depth() -> *mut c_void {
+    mtld3d_unix::current_present_depth()
+}
+
 /// Run the unix side's handler for `code`, linked into the same library.
 ///
 /// # Safety
