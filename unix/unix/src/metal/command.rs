@@ -29,8 +29,9 @@ use objc2_metal::{
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCullMode, MTLDevice,
     MTLDrawable, MTLIndexType, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResource, MTLResourceOptions,
-    MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture, MTLTextureType,
-    MTLTriangleFillMode, MTLViewport, MTLVisibilityResultMode,
+    MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLTriangleFillMode, MTLViewport,
+    MTLVisibilityResultMode,
 };
 use objc2_metal_fx::MTLFXSpatialScalerColorProcessingMode;
 use objc2_quartz_core::CAMetalDrawable;
@@ -39,12 +40,13 @@ use crate::{
     LOG_TARGET,
     metal::{
         depth_transfer::PlanePool,
-        handle::{BorrowRetained, IntoRetained},
+        handle::{BorrowRetained, IntoRetained, ReleaseRetain},
         macdrv::attachment,
         null_texture,
-        record::DeviceRecord,
+        presenter::PresentPacket,
+        record::{DEPTH_SNAPSHOT_SLOTS, DepthCapture, DeviceRecord, is_scene_depth_candidate},
         submission::{FrameSubmission, SubmissionOutcome, SubmitDescription},
-        texture::mtl_pixel_format,
+        texture::{mtl_pixel_format, new_texture},
         transient::{SubmitStamp, UploadRing},
         upscale::UpscaleCache,
     },
@@ -689,13 +691,35 @@ fn encode_frame(
         0
     };
     ctx.stamp = stamp;
+    // Off, the scene depth capture costs this one atomic load and nothing more.
+    let mut depth_capture =
+        super::presenter::depth_capture_enabled().then(|| record.depth_capture());
+    if let Some(capture) = depth_capture.as_deref_mut() {
+        // Raw depth handles are never carried across submissions; snapshots
+        // already blitted into the current slot survive mid-frame flushes until
+        // the presenting submission settles them.
+        capture.active_depth_handle = 0;
+        capture.active_draws = 0;
+        if let Some(present) = params.present_texture.into_retained() {
+            capture.last_present_size = (
+                u32::try_from(present.width()).expect("a texture width fits u32"),
+                u32::try_from(present.height()).expect("a texture height fits u32"),
+            );
+        }
+    }
     // The upload buffer's passes already set `passes_ns`; the draw passes add to it.
     let mut draw_passes_ns: u64 = 0;
     {
         let _passes = NanosSetTimer::start(&raw mut draw_passes_ns);
         for (pass_idx, pass) in passes.iter().enumerate().skip(draw_pass_start) {
-            if !encode_pass(&cmd_buf, pass, pass_idx, &mut ctx) {
+            let scene_depth = depth_capture.as_deref_mut().is_some_and(|capture| {
+                capture_depth_before_pass(ctx.device, &cmd_buf, pass, capture)
+            });
+            if !encode_pass(&cmd_buf, pass, pass_idx, scene_depth, &mut ctx) {
                 return false;
+            }
+            if let Some(capture) = depth_capture.as_deref_mut() {
+                capture_depth_after_pass(pass, scene_depth, capture);
             }
         }
     }
@@ -735,6 +759,26 @@ fn encode_frame(
             None
         }
     };
+    // The scene depth settles with the frame's present: the copy it still
+    // owes, the snapshot the packet carries, then the next slot. Mid-frame
+    // flushes (no packet) snapshot any active scene depth into the current
+    // slot while its handle is live, then drop the raw handle.
+    if let Some(capture) = depth_capture.as_deref_mut() {
+        if let Some(packet) = packet.as_mut() {
+            settle_depth_capture(ctx.device, &cmd_buf, capture, packet);
+        } else {
+            if capture.active_draws > 0
+                && capture.active_draws >= capture.best_score
+                && capture.active_depth_handle != 0
+            {
+                snapshot_active_depth(ctx.device, &cmd_buf, capture);
+            }
+            capture.active_depth_handle = 0;
+            capture.active_draws = 0;
+        }
+    }
+    drop(depth_capture);
+
     // Everything is encoded and nothing has committed: settle what the
     // pending present reads before this frame's render work can overwrite it.
     super::presenter::resolve_present_conflict(record.present(), &queue, outcome, packet.is_some());
@@ -1144,7 +1188,7 @@ fn encode_upload_cmd_buf(
     {
         let _passes = NanosSetTimer::start(&raw mut outcome.timings.passes_ns);
         for (pass_idx, pass) in passes.iter().enumerate() {
-            if !encode_pass(&upload_cb, pass, pass_idx, ctx) {
+            if !encode_pass(&upload_cb, pass, pass_idx, false, ctx) {
                 return None;
             }
         }
@@ -2662,10 +2706,210 @@ fn encode_leading_blits(
     true
 }
 
+/// Track one draw pass against the scene depth capture, before it encodes.
+///
+/// A pass whose depth texture is a scene-depth candidate is eligible, and
+/// `true` is returned for it: its depth is stored whatever its store action
+/// says. A clear of an eligible depth texture first copies the depth the
+/// draws since the previous clear left behind, when that run is the best of
+/// the frame, so the copy is taken before the clear wipes it.
+fn capture_depth_before_pass(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    pass: &PassDescriptor,
+    capture: &mut DepthCapture,
+) -> bool {
+    if pass.depth_texture.is_null() {
+        return false;
+    }
+    let Some(depth) = pass.depth_texture.into_retained() else {
+        return false;
+    };
+    let width = u32::try_from(depth.width()).expect("a texture width fits u32");
+    let height = u32::try_from(depth.height()).expect("a texture height fits u32");
+    if !is_scene_depth_candidate(width, height, capture.last_present_size) {
+        return false;
+    }
+    if pass.depth_load_action == LoadAction::Clear {
+        if capture.active_draws > 0
+            && capture.active_draws >= capture.best_score
+            && capture.active_depth_handle != 0
+        {
+            snapshot_active_depth(device, cmd_buf, capture);
+        }
+        capture.active_draws = 0;
+        capture.active_depth_handle = pass.depth_texture.raw();
+    }
+    true
+}
+
+/// Credit an encoded pass's draws to the scene depth it wrote, after it encodes.
+///
+/// The draws stay with the depth texture they accumulate on: the same
+/// texture adds to its run, and a different one takes the run over only when
+/// this pass has more draws than the run it ends.
+fn capture_depth_after_pass(pass: &PassDescriptor, eligible: bool, capture: &mut DepthCapture) {
+    if !eligible {
+        return;
+    }
+    let draws = u64::from(pass.command_count);
+    if pass.depth_texture.raw() == capture.active_depth_handle {
+        capture.active_draws += draws;
+    } else if draws > capture.active_draws {
+        capture.active_depth_handle = pass.depth_texture.raw();
+        capture.active_draws = draws;
+    }
+}
+
+/// Copy the depth texture the active run accumulates on into this frame's slot.
+///
+/// The run's depth texture was retained by the passes that drew into it, and
+/// this frame's command buffer holds it, so the copy reads the depth those
+/// passes stored. `true` when the copy was encoded, and then it is the best
+/// snapshot of the frame.
+fn snapshot_active_depth(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    capture: &mut DepthCapture,
+) -> bool {
+    // SAFETY: `active_depth_handle` was set by a depth pass of this frame, and
+    // `reset_frame` clears it before the next frame, so it names a texture the
+    // frame's submission keeps alive while this runs.
+    let Some(active) =
+        unsafe { MetalHandle::<MTLTextureKind>::new(capture.active_depth_handle) }.into_retained()
+    else {
+        return false;
+    };
+    let copied = blit_depth_into_slot(device, cmd_buf, &active, capture);
+    if copied {
+        capture.best_score = capture.active_draws;
+    }
+    copied
+}
+
+/// Settle the scene depth capture of a frame that presents.
+///
+/// Takes the copy the frame still owes, hands the packet the snapshot in the
+/// current slot, then moves the capture on to the next slot for the frame after.
+fn settle_depth_capture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    capture: &mut DepthCapture,
+    packet: &mut PresentPacket,
+) {
+    if capture.active_draws > 0
+        && capture.active_draws >= capture.best_score
+        && capture.active_depth_handle != 0
+    {
+        snapshot_active_depth(device, cmd_buf, capture);
+    }
+    if capture.has_snapshot
+        && let Some(snapshot) = capture.slots[capture.slot_index].into_retained()
+    {
+        packet.set_depth(snapshot);
+    }
+    capture.slot_index = (capture.slot_index + 1) % DEPTH_SNAPSHOT_SLOTS;
+    capture.reset_frame();
+}
+
+/// Copy `src_depth` into the current slot, allocating the slot when it does not fit.
+///
+/// The copy is a blit of the whole level 0 into `cmd_buf`, so it runs after
+/// the render passes encoded before it. `false` when the slot cannot be
+/// allocated or the encoder cannot be made; the slot's contents are then unknown.
+fn blit_depth_into_slot(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    src_depth: &ProtocolObject<dyn MTLTexture>,
+    capture: &mut DepthCapture,
+) -> bool {
+    let index = capture.slot_index;
+    let (width, height) = (src_depth.width(), src_depth.height());
+    let (format, samples) = (src_depth.pixelFormat(), src_depth.sampleCount());
+    let fits = capture.slots[index].into_retained().is_some_and(|slot| {
+        slot.width() == width
+            && slot.height() == height
+            && slot.pixelFormat() == format
+            && slot.sampleCount() == samples
+    });
+    if !fits {
+        let Some(texture) = new_depth_snapshot(device, src_depth) else {
+            mtld3d_shared::log_once_warn!(
+                target: LOG_TARGET,
+                "presenter: no scene depth snapshot could be allocated ({format:?}, {width}x{height})",
+            );
+            return false;
+        };
+        let previous = core::mem::replace(&mut capture.slots[index], texture);
+        // SAFETY: the previous slot held the retain its snapshot took; packets
+        // and command buffers that read it keep their own.
+        unsafe { previous.release_retain() };
+    }
+    let Some(dst) = capture.slots[index].into_retained() else {
+        return false;
+    };
+    let Some(blit) = cmd_buf.blitCommandEncoder() else {
+        mtld3d_shared::log_once_warn!(
+            target: LOG_TARGET,
+            "presenter: blitCommandEncoder() returned nil for a scene depth snapshot",
+        );
+        return false;
+    };
+    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+    let size = MTLSize {
+        width,
+        height,
+        depth: 1,
+    };
+    // SAFETY: objc2 typed binding; both textures are live with the same format,
+    // sample count and extent, and the region is the whole of level 0.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            src_depth, 0, 0, origin, size, &dst, 0, 0, origin,
+        );
+    }
+    blit.endEncoding();
+    capture.has_snapshot = true;
+    true
+}
+
+/// A private, sampleable texture shaped like `src`, for a scene depth snapshot.
+fn new_depth_snapshot(
+    device: &ProtocolObject<dyn MTLDevice>,
+    src: &ProtocolObject<dyn MTLTexture>,
+) -> Option<MetalHandle<MTLTextureKind>> {
+    // SAFETY: objc2 typed binding; class-method constructor on
+    // `MTLTextureDescriptor` returns a freshly autoreleased descriptor.
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            src.pixelFormat(),
+            src.width(),
+            src.height(),
+            false,
+        )
+    };
+    let samples = src.sampleCount();
+    if samples > 1 {
+        desc.setTextureType(MTLTextureType::Type2DMultisample);
+        // SAFETY: objc2 typed binding; the count is the source texture's own,
+        // which the device already accepted.
+        unsafe { desc.setSampleCount(samples) };
+    }
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(MTLStorageMode::Private);
+    let texture = new_texture(device, &desc, "mtld3d-depth-snapshot")?;
+    let label = objc2_foundation::NSString::from_str("mtld3d-depth-snapshot");
+    texture.setLabel(Some(&label));
+    // SAFETY: `Retained::into_raw` transfers the retain; the capture releases
+    // it when the slot is replaced or the device's record drops.
+    Some(unsafe { MetalHandle::<MTLTextureKind>::new(Retained::into_raw(texture) as u64) })
+}
+
 fn encode_pass(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     pass: &PassDescriptor,
     pass_idx: usize,
+    force_depth_store: bool,
     ctx: &mut EncodeContext<'_>,
 ) -> bool {
     let to_usize =
@@ -2838,7 +3082,15 @@ fn encode_pass(
             let depth_attach = rp_desc.depthAttachment();
             depth_attach.setTexture(Some(&depth_tex));
             depth_attach.setLevel(level as usize);
-            depth_attach.setStoreAction(map_store_action(pass.depth_store_action));
+            // A scene depth capture keeps this pass's depth whatever the
+            // pass asked: on a tile-based GPU, depth a pass does not store is
+            // gone once its tiles are resolved, and the snapshot reads it later.
+            let depth_store = if force_depth_store {
+                MTLStoreAction::Store
+            } else {
+                map_store_action(pass.depth_store_action)
+            };
+            depth_attach.setStoreAction(depth_store);
             match pass.depth_load_action {
                 LoadAction::Clear => {
                     depth_attach.setLoadAction(MTLLoadAction::Clear);

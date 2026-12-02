@@ -30,6 +30,7 @@
 //! under `inner` is a wait on one of the state's own condition variables.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     path::PathBuf,
     sync::{
@@ -104,6 +105,60 @@ fn load_present_hook() -> Option<(PresentHookFn, *mut core::ffi::c_void)> {
     // SAFETY: `set_present_hook` only stores a valid `PresentHookFn` pointer.
     let func: PresentHookFn = unsafe { core::mem::transmute(ptr) };
     Some((func, userdata))
+}
+
+/// Whether the submit path captures the scene depth for the present hook.
+///
+/// Off by default: while it is off the submit path reads this flag once per
+/// frame and does nothing else.
+static DEPTH_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The scene depth texture of the present the phase-0 hook is handling.
+    ///
+    /// Null outside that call. Set and cleared on the presenter thread, which
+    /// is the thread that calls the hook.
+    static CURRENT_PRESENT_DEPTH: Cell<*mut core::ffi::c_void> =
+        const { Cell::new(core::ptr::null_mut()) };
+}
+
+/// Turn scene depth capture on or off for every device of the process.
+pub fn set_depth_capture_enabled(enabled: bool) {
+    DEPTH_CAPTURE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether scene depth capture is on.
+#[must_use]
+pub fn depth_capture_enabled() -> bool {
+    DEPTH_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// The scene depth texture (a retained `MTLTexture`) of the present being handled.
+///
+/// Non-null only inside the phase-0 present hook call, and only when the
+/// present carries a captured depth. Borrowed for that call: the hook must
+/// not release it.
+#[must_use]
+pub fn current_present_depth() -> *mut core::ffi::c_void {
+    CURRENT_PRESENT_DEPTH.with(Cell::get)
+}
+
+/// Holds [`CURRENT_PRESENT_DEPTH`] for one phase-0 hook call, clearing it on drop.
+///
+/// A drop guard, so a hook that panics still leaves the slot null.
+struct PresentDepthGuard;
+
+impl PresentDepthGuard {
+    fn install(depth: *mut core::ffi::c_void) -> Self {
+        CURRENT_PRESENT_DEPTH.with(|cell| cell.set(depth));
+        Self
+    }
+}
+
+impl Drop for PresentDepthGuard {
+    fn drop(&mut self) {
+        CURRENT_PRESENT_DEPTH.with(|cell| cell.set(core::ptr::null_mut()));
+    }
 }
 
 /// Slots a snapshot can copy into, per queue.
@@ -221,6 +276,10 @@ pub struct PresentPacket {
     view: usize,
     /// The frame-latency mark of a paced present, resolved when it is presented or dropped.
     mark: Option<PacedMark>,
+    /// The scene depth a depth capture took for this frame, NULL when none.
+    ///
+    /// Handed to the phase-0 present hook through [`current_present_depth`].
+    depth: MetalHandle<MTLTextureKind>,
     /// When the frame was ready to present: the submit thread built the packet.
     ///
     /// Before the submit waits for the previous present to commit, so a
@@ -257,6 +316,7 @@ impl PresentPacket {
             slot: None,
             view,
             mark: None,
+            depth: MetalHandle::NULL,
             ready_at: Instant::now(),
         }
     }
@@ -264,6 +324,19 @@ impl PresentPacket {
     /// Give the packet the frame-latency mark of its paced present.
     pub fn set_mark(&mut self, mark: Option<PacedMark>) {
         self.mark = mark;
+    }
+
+    /// Take ownership of one retain on the frame's scene depth, releasing the one it replaces.
+    pub fn set_depth(&mut self, depth: Retained<ProtocolObject<dyn MTLTexture>>) {
+        // SAFETY: `Retained::into_raw` transfers the retain into the handle,
+        // which the next `set_depth` or the packet's `Drop` releases.
+        let depth = unsafe { MetalHandle::<MTLTextureKind>::new(Retained::into_raw(depth) as u64) };
+        let previous = core::mem::replace(&mut self.depth, depth);
+        if !previous.is_null() {
+            // SAFETY: the previous handle held the retain `set_depth` or `new`
+            // took, and no copy of it is used again.
+            unsafe { previous.release_retain() };
+        }
     }
 }
 
@@ -275,6 +348,10 @@ impl Drop for PresentPacket {
         unsafe { self.source.release_retain() };
         // SAFETY: as above, for the layer.
         unsafe { self.layer.release_retain() };
+        if !self.depth.is_null() {
+            // SAFETY: as above, for the scene depth `set_depth` took.
+            unsafe { self.depth.release_retain() };
+        }
     }
 }
 
@@ -1057,27 +1134,42 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
     let label = objc2_foundation::NSString::from_str(&format!("mtld3d-present-{seq:#x}"));
     cb.setLabel(Some(&label));
     let hook = load_present_hook();
+    // The packet's scene depth, retained for the phase-0 call alone.
+    let present_depth = hook.and_then(|_| {
+        inner
+            .pending
+            .front()
+            .and_then(|packet| packet.depth.into_retained())
+    });
+    let depth_ptr = present_depth
+        .as_deref()
+        .map_or(core::ptr::null_mut(), |depth| {
+            core::ptr::from_ref::<ProtocolObject<dyn MTLTexture>>(depth) as *mut core::ffi::c_void
+        });
     let mut hook_rc = 0i32;
     let paced = if let Some((func, userdata)) = hook {
         let dev = cb.device();
-        // SAFETY: all ObjC pointers are retained for the duration of this call.
-        hook_rc = unsafe {
-            func(
-                0,
-                core::ptr::from_ref::<ProtocolObject<dyn objc2_metal::MTLDevice>>(&*dev)
-                    as *mut core::ffi::c_void,
-                core::ptr::from_ref::<ProtocolObject<dyn MTLCommandQueue>>(queue)
-                    as *mut core::ffi::c_void,
-                core::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&*cb)
-                    as *mut core::ffi::c_void,
-                core::ptr::from_ref::<CAMetalLayer>(&*layer) as *mut core::ffi::c_void,
-                core::ptr::from_ref::<ProtocolObject<dyn CAMetalDrawable>>(&*drawable)
-                    as *mut core::ffi::c_void,
-                core::ptr::from_ref::<ProtocolObject<dyn MTLTexture>>(&*source)
-                    as *mut core::ffi::c_void,
-                seq,
-                userdata,
-            )
+        hook_rc = {
+            let _depth = PresentDepthGuard::install(depth_ptr);
+            // SAFETY: all ObjC pointers are retained for the duration of this call.
+            unsafe {
+                func(
+                    0,
+                    core::ptr::from_ref::<ProtocolObject<dyn objc2_metal::MTLDevice>>(&*dev)
+                        as *mut core::ffi::c_void,
+                    core::ptr::from_ref::<ProtocolObject<dyn MTLCommandQueue>>(queue)
+                        as *mut core::ffi::c_void,
+                    core::ptr::from_ref::<ProtocolObject<dyn MTLCommandBuffer>>(&*cb)
+                        as *mut core::ffi::c_void,
+                    core::ptr::from_ref::<CAMetalLayer>(&*layer) as *mut core::ffi::c_void,
+                    core::ptr::from_ref::<ProtocolObject<dyn CAMetalDrawable>>(&*drawable)
+                        as *mut core::ffi::c_void,
+                    core::ptr::from_ref::<ProtocolObject<dyn MTLTexture>>(&*source)
+                        as *mut core::ffi::c_void,
+                    seq,
+                    userdata,
+                )
+            }
         };
         if hook_rc > 0 {
             hook_rc == 2 || hook_rc == 4
