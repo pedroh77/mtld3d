@@ -135,6 +135,8 @@ struct PresentFrame<'a> {
     drawable_wait_ns: u64,
     /// The scene depth this frame's capture took, handed to phase `0` alone.
     depth: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The pre-HUD scene colour this frame's capture took, handed to phase `0` alone.
+    scene_color: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
 impl PresentFrame<'_> {
@@ -168,11 +170,17 @@ impl PresentFrame<'_> {
             .depth
             .as_deref()
             .map_or(core::ptr::null_mut(), hook_ptr);
+        let scene_color = self
+            .scene_color
+            .as_deref()
+            .map_or(core::ptr::null_mut(), hook_ptr);
         // SAFETY: every object passed is retained by the caller for the whole
         // call, which is the hook's contract as [`PresentHookFn`] states it,
-        // and the depth guard clears the slot when the call returns or unwinds.
+        // and the depth and scene colour guards clear their slots when the
+        // call returns or unwinds.
         let answer = unsafe {
             let _depth = PresentDepthGuard::install(depth);
+            let _scene_color = PresentSceneColorGuard::install(scene_color);
             func(
                 0,
                 hook_ptr(&*device),
@@ -243,6 +251,15 @@ thread_local! {
         const { Cell::new(core::ptr::null_mut()) };
 }
 
+thread_local! {
+    /// The pre-HUD scene colour texture of the present the phase-0 hook is handling.
+    ///
+    /// Null outside that call. Set and cleared on the presenter thread, which
+    /// is the thread that calls the hook.
+    static CURRENT_PRESENT_SCENE_COLOR: Cell<*mut core::ffi::c_void> =
+        const { Cell::new(core::ptr::null_mut()) };
+}
+
 /// Turn scene depth capture on or off for every device of the process.
 pub fn set_depth_capture_enabled(enabled: bool) {
     DEPTH_CAPTURE_ENABLED.store(enabled, Ordering::Release);
@@ -252,6 +269,23 @@ pub fn set_depth_capture_enabled(enabled: bool) {
 #[must_use]
 pub fn depth_capture_enabled() -> bool {
     DEPTH_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Whether the submit path captures the pre-HUD scene colour for the present hook.
+///
+/// Off by default: while it is off the submit path reads this flag once per
+/// frame and does nothing else.
+static SCENE_COLOR_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Turn pre-HUD scene colour capture on or off for every device of the process.
+pub fn set_scene_color_capture_enabled(enabled: bool) {
+    SCENE_COLOR_CAPTURE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether pre-HUD scene colour capture is on.
+#[must_use]
+pub fn scene_color_capture_enabled() -> bool {
+    SCENE_COLOR_CAPTURE_ENABLED.load(Ordering::Acquire)
 }
 
 /// The scene depth texture (a retained `MTLTexture`) of the present being handled.
@@ -279,6 +313,34 @@ impl PresentDepthGuard {
 impl Drop for PresentDepthGuard {
     fn drop(&mut self) {
         CURRENT_PRESENT_DEPTH.with(|cell| cell.set(core::ptr::null_mut()));
+    }
+}
+
+/// The pre-HUD scene colour texture (a retained `MTLTexture`) of the present being handled.
+///
+/// Non-null only inside the phase-0 present hook call, and only when the
+/// present carries a captured scene colour. Borrowed for that call: the hook
+/// must not release it.
+#[must_use]
+pub fn current_present_scene_color() -> *mut core::ffi::c_void {
+    CURRENT_PRESENT_SCENE_COLOR.with(Cell::get)
+}
+
+/// Holds [`CURRENT_PRESENT_SCENE_COLOR`] for one phase-0 hook call, clearing it on drop.
+///
+/// A drop guard, so a hook that panics still leaves the slot null.
+struct PresentSceneColorGuard;
+
+impl PresentSceneColorGuard {
+    fn install(scene_color: *mut core::ffi::c_void) -> Self {
+        CURRENT_PRESENT_SCENE_COLOR.with(|cell| cell.set(scene_color));
+        Self
+    }
+}
+
+impl Drop for PresentSceneColorGuard {
+    fn drop(&mut self) {
+        CURRENT_PRESENT_SCENE_COLOR.with(|cell| cell.set(core::ptr::null_mut()));
     }
 }
 
@@ -412,6 +474,10 @@ pub struct PresentPacket {
     ///
     /// Handed to the phase-0 present hook through [`current_present_depth`].
     depth: MetalHandle<MTLTextureKind>,
+    /// The pre-HUD scene colour a capture took for this frame, NULL when none.
+    ///
+    /// Handed to the phase-0 present hook through [`current_present_scene_color`].
+    scene_color: MetalHandle<MTLTextureKind>,
     /// When the frame was ready to present: the submit thread built the packet.
     ///
     /// Before the submit waits for the previous present to commit, so a
@@ -449,6 +515,7 @@ impl PresentPacket {
             view,
             mark: None,
             depth: MetalHandle::NULL,
+            scene_color: MetalHandle::NULL,
             ready_at: Instant::now(),
         }
     }
@@ -470,6 +537,20 @@ impl PresentPacket {
             unsafe { previous.release_retain() };
         }
     }
+
+    /// Take ownership of one retain on the frame's scene colour, releasing the one it replaces.
+    pub fn set_scene_color(&mut self, scene_color: Retained<ProtocolObject<dyn MTLTexture>>) {
+        // SAFETY: `Retained::into_raw` transfers the retain into the handle,
+        // which the next `set_scene_color` or the packet's `Drop` releases.
+        let scene_color =
+            unsafe { MetalHandle::<MTLTextureKind>::new(Retained::into_raw(scene_color) as u64) };
+        let previous = core::mem::replace(&mut self.scene_color, scene_color);
+        if !previous.is_null() {
+            // SAFETY: the previous handle held the retain `set_scene_color` or
+            // `new` took, and no copy of it is used again.
+            unsafe { previous.release_retain() };
+        }
+    }
 }
 
 impl Drop for PresentPacket {
@@ -483,6 +564,10 @@ impl Drop for PresentPacket {
         if !self.depth.is_null() {
             // SAFETY: as above, for the scene depth `set_depth` took.
             unsafe { self.depth.release_retain() };
+        }
+        if !self.scene_color.is_null() {
+            // SAFETY: as above, for the scene colour `set_scene_color` took.
+            unsafe { self.scene_color.release_retain() };
         }
     }
 }
@@ -1262,6 +1347,13 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
             .front()
             .and_then(|packet| packet.depth.into_retained())
     });
+    // The packet's pre-HUD scene colour, which only a hook reads, retained for its call.
+    let scene_color = hook.and_then(|_| {
+        inner
+            .pending
+            .front()
+            .and_then(|packet| packet.scene_color.into_retained())
+    });
     let frame = PresentFrame {
         record,
         attachment: attachment.as_ref(),
@@ -1272,6 +1364,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
         seq,
         drawable_wait_ns,
         depth,
+        scene_color,
     };
     let (paced, hook_rc) = hook.map_or_else(
         || (frame.encode_builtin(), 0),

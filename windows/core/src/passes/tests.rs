@@ -1145,6 +1145,63 @@ fn a_full_visibility_buffer_keeps_the_passes_on_either_side_apart() {
     assert!(s.passes()[1].has_counting_visibility());
 }
 
+/// Record two passes on one target, the second opened on a queued scene-colour capture.
+fn scene_color_halves(split: fn(&mut PassState)) -> PassState {
+    let mut s = fresh();
+    s.set_color_render_target(
+        tex(0x3000),
+        BB_SIZE.0,
+        BB_SIZE.1,
+        RT_FORMAT,
+        RenderScale::IDENTITY,
+    );
+    s.emit_command(dummy_draw());
+    split(&mut s);
+    s.queue_scene_color_capture();
+    s.emit_command(dummy_draw());
+    s.end_current_pass("test");
+    assert_eq!(s.passes().len(), 2);
+    assert!(!s.passes()[0].capture_scene_color());
+    assert!(s.passes()[1].capture_scene_color());
+    s
+}
+
+#[test]
+fn a_scene_color_capture_keeps_the_pass_it_lands_on_apart() {
+    // Rule J would otherwise fuse the two halves into one Metal pass and move
+    // the copy the capture takes past the first half's draws.
+    let mut s = scene_color_halves(|s| s.end_current_pass("test"));
+    assert_eq!(s.passes()[1].color_load(), ColorLoad::Load);
+    s.merge_adjacent_identical_passes();
+    assert_eq!(s.passes().len(), 2, "the capture bars the join");
+    assert!(s.passes()[1].capture_scene_color());
+}
+
+#[test]
+fn a_queued_scene_color_capture_lands_on_the_next_pass_and_clears_at_the_end() {
+    let mut s = fresh();
+    s.set_color_render_target(
+        tex(0x3000),
+        BB_SIZE.0,
+        BB_SIZE.1,
+        RT_FORMAT,
+        RenderScale::IDENTITY,
+    );
+    s.emit_command(dummy_draw());
+    s.end_current_pass("scene_color_capture");
+    s.queue_scene_color_capture();
+    s.emit_command(dummy_draw());
+    assert_eq!(s.passes().len(), 2);
+    assert!(!s.passes()[0].capture_scene_color());
+    assert!(s.passes()[1].capture_scene_color());
+    // The queued flag was drained by the pass it landed on, so the pass after
+    // starts without one.
+    s.end_current_pass("test");
+    s.emit_command(dummy_draw());
+    assert_eq!(s.passes().len(), 3);
+    assert!(!s.passes()[2].capture_scene_color());
+}
+
 #[test]
 fn a_full_visibility_buffer_keeps_the_render_target_0_decision() {
     // The draw that fills the buffer already left render target 0 out of

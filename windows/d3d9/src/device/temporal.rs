@@ -10,8 +10,8 @@
 use mtld3d_core::{
     depth_plane::DepthTexture,
     encoder_data::{
-        DepthTransfer, DestroyTextureOp, SetTemporalDrawOp, StretchKind, TemporalUpscaleSceneOp,
-        TextureInfo,
+        CaptureSceneColorOp, DepthTransfer, DestroyTextureOp, RtBinding, SetTemporalDrawOp,
+        StretchKind, TemporalUpscaleSceneOp, TextureInfo,
     },
     ids::TextureId,
     render_scale::RenderScale,
@@ -25,7 +25,10 @@ use mtld3d_shared::{
     mtl::{PixelFormat, TextureCreateFlags, TextureUsage},
     mtl_handle::MTLTextureKind,
 };
-use mtld3d_types::{D3DCLEAR_STENCIL, D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DRS_STENCILENABLE};
+use mtld3d_types::{
+    D3DCLEAR_STENCIL, D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DRS_STENCILENABLE, D3DRS_ZENABLE,
+    D3DUSAGE_RENDERTARGET,
+};
 
 use super::{DeviceInner, LOG_TARGET, ResolveDepthSurfaceOp, SnapshotDirty};
 use crate::{texture::Direct3DTexture9, unix_call::unix_call};
@@ -97,6 +100,83 @@ impl DeviceInner {
         {
             self.mark_snapshot_dirty(SnapshotDirty::STAGES);
         }
+        self.track_scene_color_capture();
+    }
+
+    /// Queue the frame's pre-HUD scene-colour capture once the draw about to be
+    /// recorded is the overlay's first.
+    ///
+    /// Applies before every draw the device records. The pass a queued capture
+    /// lands on copies its colour attachment before its first command, so the
+    /// copy holds the scene and not the overlay. With capture off this costs one
+    /// atomic load per draw.
+    pub fn track_scene_color_capture(&mut self) {
+        if !mtld3d_core::temporal::scene_color_capture_enabled()
+            || self.scene_color_tracker.captured_this_frame
+        {
+            return;
+        }
+        let rt0_is_bb = self
+            .last_color_rt_binding
+            .as_ref()
+            .is_none_or(|(binding, _)| matches!(binding, RtBinding::Backbuffer { .. }));
+        let z_enabled = !self.bound_rt.depth_stencil().is_null()
+            && self.render_state(D3DRS_ZENABLE as usize) != 0;
+        if z_enabled {
+            self.scene_color_tracker.had_depth_draw = true;
+            if rt0_is_bb {
+                self.scene_color_tracker.backbuffer_has_direct_3d = true;
+            }
+        }
+        if !rt0_is_bb || !self.scene_color_tracker.had_depth_draw {
+            return;
+        }
+        if self.samples_scene_sized_rt() {
+            self.scene_color_tracker.backbuffer_has_scene_from_rt = true;
+            return;
+        }
+        let tracker = &self.scene_color_tracker;
+        let overlay_starts = (tracker.backbuffer_has_scene_from_rt
+            || (tracker.backbuffer_has_direct_3d && !z_enabled))
+            && !self.backbuffer_handle.is_null();
+        if !overlay_starts {
+            return;
+        }
+        self.push_control(CaptureSceneColorOp);
+        self.scene_color_tracker.captured_this_frame = true;
+        mtld3d_shared::log_once_info!(target: LOG_TARGET,
+            "scene_color: captured backbuffer {}x{} before first HUD draw",
+            self.backbuffer_width,
+            self.backbuffer_height
+        );
+    }
+
+    /// Whether any bound stage samples a render target at least half the back buffer's size.
+    ///
+    /// That is what a compositing draw reads after the scaled scene was rendered
+    /// elsewhere, and what separates it from a depth-tested 3D draw into the back
+    /// buffer.
+    fn samples_scene_sized_rt(&self) -> bool {
+        let mut mask = self.stage_bindings().bound_mask();
+        while mask != 0 {
+            let stage = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let tex_ptr = self.stage_bindings().texture(stage);
+            if tex_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: non-null stage slot is held alive by stage-bindings refcount.
+            let tex = unsafe { &*tex_ptr };
+            if tex.d3d_usage() & D3DUSAGE_RENDERTARGET == 0 || tex.is_depth_format() {
+                continue;
+            }
+            if tex.inner().mip_width(0) >= self.backbuffer_width / 2
+                && tex.inner().mip_height(0) >= self.backbuffer_height / 2
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether any currently bound pixel-shader stage holds a temporal-scaled texture.

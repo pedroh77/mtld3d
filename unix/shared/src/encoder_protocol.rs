@@ -64,6 +64,8 @@ pub enum EncoderOpcode {
     ReadColorToMemory = 50,
     SetTemporalDraw = 51,
     TemporalUpscaleScene = 52,
+    /// The next pass records the scene colour the frame has drawn so far.
+    CaptureSceneColor = 53,
 }
 
 /// How far a frame submission waits on the native pipeline.

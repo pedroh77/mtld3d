@@ -53,6 +53,7 @@ fn operation_tags_keep_the_existing_wire_numbers() {
         (50, EncoderOpcode::ReadColorToMemory),
         (51, EncoderOpcode::SetTemporalDraw),
         (52, EncoderOpcode::TemporalUpscaleScene),
+        (53, EncoderOpcode::CaptureSceneColor),
     ];
     for (raw, operation) in operations {
         assert_eq!(u16::from(operation), raw);
@@ -63,7 +64,7 @@ fn operation_tags_keep_the_existing_wire_numbers() {
 #[test]
 fn every_unknown_operation_tag_is_rejected_before_construction() {
     for raw in u16::MIN..=u16::MAX {
-        let valid = (1..=52).contains(&raw) && !matches!(raw, 5 | 14 | 44);
+        let valid = (1..=53).contains(&raw) && !matches!(raw, 5 | 14 | 44);
         if valid {
             assert!(EncoderOpcode::try_from(raw).is_ok());
         } else {

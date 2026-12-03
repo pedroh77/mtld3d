@@ -145,6 +145,18 @@ pub extern "system" fn set_depth_capture_enabled(enabled: i32) {
     mtld3d_unix::set_depth_capture_enabled(enabled != 0);
 }
 
+/// `mtld3d_set_scene_color_capture_enabled`: turn the pre-HUD scene colour capture on or off.
+///
+/// Both halves follow the switch: the core side decides when the device queues
+/// the capture, and the unix side decides whether the submit path copies it.
+/// On (non-zero) costs the submit path the copy it describes; off is the
+/// default, where a frame's submit reads one atomic and does nothing else.
+#[unsafe(export_name = "mtld3d_set_scene_color_capture_enabled")]
+pub extern "system" fn set_scene_color_capture_enabled(enabled: i32) {
+    mtld3d_core::temporal::set_scene_color_capture_enabled(enabled != 0);
+    mtld3d_unix::set_scene_color_capture_enabled(enabled != 0);
+}
+
 /// Store the temporal upscaling config, or restore the defaults when `cfg` is null.
 ///
 /// # Safety
@@ -180,6 +192,15 @@ pub extern "system" fn get_scene_cas_active() -> i32 {
 #[unsafe(export_name = "mtld3d_get_present_depth")]
 pub extern "system" fn get_present_depth() -> *mut c_void {
     mtld3d_unix::current_present_depth()
+}
+
+/// `mtld3d_get_present_scene_color`: the present's pre-HUD scene colour texture.
+///
+/// A borrowed `MTLTexture`, null outside the phase-0 hook call and when the
+/// present carries no captured scene colour. The hook must not release it.
+#[unsafe(export_name = "mtld3d_get_present_scene_color")]
+pub extern "system" fn get_present_scene_color() -> *mut c_void {
+    mtld3d_unix::current_present_scene_color()
 }
 
 /// Run the unix side's handler for `code`, linked into the same library.
