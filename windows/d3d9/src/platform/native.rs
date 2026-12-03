@@ -203,6 +203,23 @@ pub extern "system" fn get_present_scene_color() -> *mut c_void {
     mtld3d_unix::current_present_scene_color()
 }
 
+/// `mtld3d_get_present_temporal_info`: the present's live `MetalFX` temporal scaler metadata.
+///
+/// Writes `*out` and returns non-zero when the present ran a temporal scaler,
+/// zero (leaving `*out` untouched) when it ran none or `out` is null. The
+/// scaler it names is borrowed for the hook call: the host must not release it.
+///
+/// # Safety
+///
+/// `out` is null or writable for one `mtld3d_unix::PresentTemporalInfo`.
+#[unsafe(export_name = "mtld3d_get_present_temporal_info")]
+pub unsafe extern "system" fn get_present_temporal_info(
+    out: *mut mtld3d_unix::PresentTemporalInfo,
+) -> i32 {
+    // SAFETY: the caller's contract is the callee's.
+    i32::from(unsafe { mtld3d_unix::current_present_temporal_info(out) })
+}
+
 /// Run the unix side's handler for `code`, linked into the same library.
 ///
 /// # Safety

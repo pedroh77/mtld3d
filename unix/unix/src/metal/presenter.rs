@@ -60,6 +60,7 @@ use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLDrawable, MTLOrigin, MTLPixelFormat, MTLResource, MTLSize, MTLTexture,
 };
+use objc2_metal_fx::MTLFXTemporalScaler;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use wake_timer::WakeTimer;
 
@@ -137,6 +138,8 @@ struct PresentFrame<'a> {
     depth: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// The pre-HUD scene colour this frame's capture took, handed to phase `0` alone.
     scene_color: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The temporal scaler this frame ran, handed to phase `0` alone.
+    temporal: Option<PresentTemporalInfo>,
 }
 
 impl PresentFrame<'_> {
@@ -176,11 +179,11 @@ impl PresentFrame<'_> {
             .map_or(core::ptr::null_mut(), hook_ptr);
         // SAFETY: every object passed is retained by the caller for the whole
         // call, which is the hook's contract as [`PresentHookFn`] states it,
-        // and the depth and scene colour guards clear their slots when the
-        // call returns or unwinds.
+        // and the guards clear their slots when the call returns or unwinds.
         let answer = unsafe {
             let _depth = PresentDepthGuard::install(depth);
             let _scene_color = PresentSceneColorGuard::install(scene_color);
+            let _temporal = PresentTemporalGuard::install(self.temporal);
             func(
                 0,
                 hook_ptr(&*device),
@@ -344,6 +347,171 @@ impl Drop for PresentSceneColorGuard {
     }
 }
 
+/// What the frame's `MetalFX` temporal scaler did for the present being handled.
+///
+/// Copied out of the presenting packet into [`CURRENT_PRESENT_TEMPORAL`] for the
+/// phase-0 present hook, so a host that runs both the temporal scaler and frame
+/// generation builds its interpolator from the scaler the frame actually ran,
+/// with the jitter that frame used.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresentTemporalInfo {
+    /// The `id<MTLFXTemporalScaler>` the frame ran, borrowed for the hook call.
+    ///
+    /// The host must not release it. Null when the frame ran none.
+    pub scaler: *mut core::ffi::c_void,
+    /// The scaler's input (render-resolution) width.
+    pub input_width: u32,
+    /// The scaler's input (render-resolution) height.
+    pub input_height: u32,
+    /// The scaler's output (display-resolution) width.
+    pub output_width: u32,
+    /// The scaler's output (display-resolution) height.
+    pub output_height: u32,
+    /// The frame's horizontal jitter offset, in input pixels.
+    pub jitter_x: f32,
+    /// The frame's vertical jitter offset, in input pixels.
+    pub jitter_y: f32,
+}
+
+/// An owned temporal-scaler record: one retain on the scaler plus the scaler's sizes.
+///
+/// The retain is held as a raw address rather than a `Retained` so a
+/// [`PresentPacket`] stays `Send` without asserting it, the way the packet's
+/// textures are. Dropping the record releases that one retain.
+pub struct PresentTemporal {
+    scaler_ptr: usize,
+    /// The scaler's input (render-resolution) width.
+    pub input_width: u32,
+    /// The scaler's input (render-resolution) height.
+    pub input_height: u32,
+    /// The scaler's output (display-resolution) width.
+    pub output_width: u32,
+    /// The scaler's output (display-resolution) height.
+    pub output_height: u32,
+    /// The frame's horizontal jitter offset, in input pixels.
+    pub jitter_x: f32,
+    /// The frame's vertical jitter offset, in input pixels.
+    pub jitter_y: f32,
+}
+
+impl PresentTemporal {
+    /// Take ownership of one retain on `scaler` for the record's lifetime.
+    pub fn from_retained(
+        scaler: Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
+        iw: u32,
+        ih: u32,
+        ow: u32,
+        oh: u32,
+        jx: f32,
+        jy: f32,
+    ) -> Self {
+        // SAFETY: `Retained::into_raw` transfers the retain into the raw
+        // address; `Drop` hands that one retain back to `Retained::from_raw`.
+        let scaler_ptr = Retained::into_raw(scaler) as usize;
+        Self {
+            scaler_ptr,
+            input_width: iw,
+            input_height: ih,
+            output_width: ow,
+            output_height: oh,
+            jitter_x: jx,
+            jitter_y: jy,
+        }
+    }
+
+    /// A second retain on the scaler, `None` when the record's address is null.
+    #[must_use]
+    pub fn clone_retained(&self) -> Option<Retained<ProtocolObject<dyn MTLFXTemporalScaler>>> {
+        if self.scaler_ptr == 0 {
+            return None;
+        }
+        // SAFETY: `scaler_ptr` is null (filtered above) or the live retain
+        // `from_retained` took and this record still holds.
+        unsafe { Retained::retain(self.scaler_ptr as *mut ProtocolObject<dyn MTLFXTemporalScaler>) }
+    }
+
+    /// The borrowed packet the phase-0 present hook reads.
+    #[must_use]
+    pub const fn as_info(&self) -> PresentTemporalInfo {
+        PresentTemporalInfo {
+            scaler: self.scaler_ptr as *mut core::ffi::c_void,
+            input_width: self.input_width,
+            input_height: self.input_height,
+            output_width: self.output_width,
+            output_height: self.output_height,
+            jitter_x: self.jitter_x,
+            jitter_y: self.jitter_y,
+        }
+    }
+}
+
+impl Drop for PresentTemporal {
+    fn drop(&mut self) {
+        if self.scaler_ptr == 0 {
+            return;
+        }
+        // SAFETY: the record holds the single retain `from_retained` took and
+        // hands it back exactly once, here.
+        unsafe {
+            drop(Retained::from_raw(
+                self.scaler_ptr as *mut ProtocolObject<dyn MTLFXTemporalScaler>,
+            ));
+        }
+        self.scaler_ptr = 0;
+    }
+}
+
+thread_local! {
+    /// The temporal scaler of the present the phase-0 hook is handling.
+    ///
+    /// `None` outside that call, and for a frame that ran no temporal scaler.
+    /// Set and cleared on the presenter thread, which is the thread that calls
+    /// the hook.
+    static CURRENT_PRESENT_TEMPORAL: Cell<Option<PresentTemporalInfo>> = const { Cell::new(None) };
+}
+
+/// The temporal scaler metadata of the present being handled.
+///
+/// Writes `*out` and returns `true` when the present ran a `MetalFX` temporal
+/// scaler; returns `false`, leaving `*out` untouched, when it ran none or `out`
+/// is null. The scaler it names is borrowed for the phase-0 hook call: the hook
+/// must not release it.
+///
+/// # Safety
+///
+/// `out` is null or writable for one [`PresentTemporalInfo`].
+#[must_use]
+pub unsafe fn current_present_temporal_info(out: *mut PresentTemporalInfo) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let Some(info) = CURRENT_PRESENT_TEMPORAL.with(Cell::get) else {
+        return false;
+    };
+    // SAFETY: the caller's assertion — `out` is non-null and writable.
+    unsafe { out.write(info) };
+    true
+}
+
+/// Holds [`CURRENT_PRESENT_TEMPORAL`] for one phase-0 hook call, clearing it on drop.
+///
+/// A drop guard, so a hook that panics still leaves the slot empty.
+struct PresentTemporalGuard;
+
+impl PresentTemporalGuard {
+    fn install(temporal: Option<PresentTemporalInfo>) -> Self {
+        CURRENT_PRESENT_TEMPORAL.with(|cell| cell.set(temporal));
+        Self
+    }
+}
+
+impl Drop for PresentTemporalGuard {
+    fn drop(&mut self) {
+        CURRENT_PRESENT_TEMPORAL.with(|cell| cell.set(None));
+    }
+}
+
 /// Slots a snapshot can copy into, per queue.
 ///
 /// A slot is busy from the copy until the present reading it commits, and
@@ -478,6 +646,10 @@ pub struct PresentPacket {
     ///
     /// Handed to the phase-0 present hook through [`current_present_scene_color`].
     scene_color: MetalHandle<MTLTextureKind>,
+    /// The `MetalFX` temporal scaler this frame ran, `None` when it ran none.
+    ///
+    /// Handed to the phase-0 present hook through [`current_present_temporal_info`].
+    temporal: Option<PresentTemporal>,
     /// When the frame was ready to present: the submit thread built the packet.
     ///
     /// Before the submit waits for the previous present to commit, so a
@@ -516,6 +688,7 @@ impl PresentPacket {
             mark: None,
             depth: MetalHandle::NULL,
             scene_color: MetalHandle::NULL,
+            temporal: None,
             ready_at: Instant::now(),
         }
     }
@@ -550,6 +723,13 @@ impl PresentPacket {
             // `new` took, and no copy of it is used again.
             unsafe { previous.release_retain() };
         }
+    }
+
+    /// Take ownership of the frame's temporal-scaler record.
+    ///
+    /// Any record the packet already carried is dropped, returning its retain.
+    pub fn set_temporal(&mut self, temporal: PresentTemporal) {
+        self.temporal = Some(temporal);
     }
 }
 
@@ -1354,6 +1534,24 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
             .front()
             .and_then(|packet| packet.scene_color.into_retained())
     });
+    // The packet's temporal scaler, retained for the phase-0 call alone so it
+    // stays live across the hook the way the depth and scene colour do.
+    let present_temporal = hook.and_then(|_| {
+        inner
+            .pending
+            .front()
+            .and_then(|packet| packet.temporal.as_ref())
+            .map(|temporal| (temporal.clone_retained(), temporal.as_info()))
+    });
+    let temporal_info = present_temporal
+        .as_ref()
+        .map(|(scaler, info)| PresentTemporalInfo {
+            scaler: scaler.as_deref().map_or(core::ptr::null_mut(), |scaler| {
+                core::ptr::from_ref::<ProtocolObject<dyn MTLFXTemporalScaler>>(scaler)
+                    as *mut core::ffi::c_void
+            }),
+            ..*info
+        });
     let frame = PresentFrame {
         record,
         attachment: attachment.as_ref(),
@@ -1365,6 +1563,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
         drawable_wait_ns,
         depth,
         scene_color,
+        temporal: temporal_info,
     };
     let (paced, hook_rc) = hook.map_or_else(
         || (frame.encode_builtin(), 0),
