@@ -295,6 +295,20 @@ capture_control!(
         );
     }
 );
+// The scene-colour capture carries no payload of its own: the marker alone moves the
+// capture to the boundary it was queued at, which the next pass's flags carry.
+capture_control!(
+    CaptureSceneColorOp,
+    CaptureSceneColor,
+    v,
+    recorder,
+    scratch,
+    tag,
+    {
+        let _ = v;
+        capture_fixed!(recorder, scratch, tag, IdRecord { id: 0 });
+    }
+);
 // The op stays boxed through capture, so a rejected frame's ledger does not grow with it either.
 impl CaptureControl for Box<crate::encoder_data::TemporalUpscaleSceneOp> {
     fn capture(

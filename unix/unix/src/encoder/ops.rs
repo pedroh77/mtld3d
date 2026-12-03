@@ -149,6 +149,9 @@ fn execute_control(
                 cam_params: r.cam_params,
             });
         }
+        EncoderOpcode::CaptureSceneColor => {
+            enc.begin_capture_scene_color();
+        }
         EncoderOpcode::SetVertexSampler => {
             let r = borrow::<records::SetVertexSamplerRecord>(payload)?;
             enc.set_vertex_sampler_binding(r.slot as usize, r.state);

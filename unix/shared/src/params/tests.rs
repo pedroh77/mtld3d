@@ -164,6 +164,27 @@ fn pass_descriptor_flags_preserve_ordinary_pass_bytes() {
     assert_eq!(core::mem::size_of::<PassDescriptor>(), 208);
 }
 
+#[test]
+fn scene_color_capture_bit_rides_pass_flags_without_moving_any_other_field() {
+    // The bit is bit 0, which the subresource packing leaves unassigned, so the
+    // descriptor's layout and size do not change.
+    assert_eq!(PassDescriptor::SCENE_COLOR_CAPTURE, 1);
+    let flags = PassDescriptor::pack_flags(5, 9, 3);
+    let plain = pass_with_flags(flags);
+    assert!(!plain.capture_scene_color());
+    let captured = pass_with_flags(flags).with_scene_color_capture(true);
+    assert!(captured.capture_scene_color());
+    assert_eq!(captured.pass_flags, plain.pass_flags | 1);
+    // The subresource fields keep their values, bit 0 aside.
+    assert_eq!(captured.color_slice(), plain.color_slice());
+    assert_eq!(captured.color_level(), plain.color_level());
+    assert_eq!(captured.depth_level(), plain.depth_level());
+    let cleared = captured.with_scene_color_capture(false);
+    assert!(!cleared.capture_scene_color());
+    assert_eq!(cleared.pass_flags, plain.pass_flags);
+}
+
+
 /// A blit-only descriptor carrying `pass_flags`, for reading the flags back.
 fn pass_with_flags(pass_flags: u32) -> PassDescriptor {
     PassDescriptor {

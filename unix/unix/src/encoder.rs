@@ -5671,6 +5671,17 @@ impl FrameEncoder {
         self.temporal_mip_bias = mip_bias;
     }
 
+    /// Snapshot the frame's scene colour before the next pass draws over it.
+    ///
+    /// The open pass ends and the next one to open carries the capture, so the
+    /// submit path copies that pass's colour attachment before its first
+    /// command. The copy then holds the scene the passes so far drew, and not
+    /// the overlay the next pass is about.
+    pub fn begin_capture_scene_color(&mut self) {
+        self.end_current_pass("scene_color_capture");
+        self.pass_state.queue_scene_color_capture();
+    }
+
     /// Order a temporal upscale of the scaled scene after every pass recorded so far.
     ///
     /// The upscale reads what the passes before it wrote, so the open pass closes and the step
@@ -10481,7 +10492,12 @@ fn pass_to_descriptor(
         command_count: u32::try_from(p.commands().len()).expect("per-pass command count fits u32"),
         leading_blits_count: u32::try_from(leading.len())
             .expect("per-pass leading blit count fits u32"),
-        pass_flags: PassDescriptor::pack_flags(p.color_slice(), p.color_level(), p.depth_level()),
+        pass_flags: PassDescriptor::pack_flags(p.color_slice(), p.color_level(), p.depth_level())
+            | if p.capture_scene_color() {
+                PassDescriptor::SCENE_COLOR_CAPTURE
+            } else {
+                0
+            },
         reserved: 0,
         extra_color: core::array::from_fn(|i| {
             let a = &p.extra_color()[i];

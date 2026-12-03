@@ -962,6 +962,15 @@ pub struct Pass {
     color_clear_quad_ranges: Vec<(usize, usize)>,
     /// Render targets 1..3; all unbound on a single-target pass.
     extra_color: [PassColorAttachment; 3],
+    /// Whether the submit path snapshots this pass's colour attachment.
+    ///
+    /// Drained from `PassState::pending_scene_color_capture` at pass open. The
+    /// copy runs before the pass's first command, so the snapshot holds the
+    /// frame's scene colour — everything drawn by the passes before it — and
+    /// not the overlay the pass was opened for. Every pass rule treats such a
+    /// pass as a barrier: it is never merged, culled, coalesced or stripped,
+    /// since each of those would move or drop the copy.
+    capture_scene_color: bool,
 }
 
 impl Pass {
@@ -1336,6 +1345,12 @@ impl Pass {
     #[must_use]
     pub const fn has_counting_visibility(&self) -> bool {
         self.has_counting_visibility
+    }
+
+    /// Whether the submit path snapshots this pass's colour attachment before it draws.
+    #[must_use]
+    pub const fn capture_scene_color(&self) -> bool {
+        self.capture_scene_color
     }
 
     /// Which of the frame's visibility buffers the submit path binds to this pass.
@@ -1728,6 +1743,14 @@ pub struct PassState {
     /// still run.
     pending_leading_blits: Vec<BlitCommand>,
 
+    /// A scene-colour capture queued for the next pass that has a colour
+    /// attachment.
+    ///
+    /// Drained into the next pass's `capture_scene_color` at `ensure_pass_open`,
+    /// like `pending_leading_blits`. Retained across a depth-only half pass so
+    /// the inner pass that actually draws takes the copy.
+    pending_scene_color_capture: bool,
+
     /// Color-attachment textures that have already been used as an rt this D3D9 frame.
     ///
     /// Inserted at `ensure_pass_open`. First-use opens the door to
@@ -2008,6 +2031,7 @@ impl PassState {
             viewport_jitter: [0, 0],
             last_emitted_viewport: None,
             pending_leading_blits: Vec::new(),
+            pending_scene_color_capture: false,
             seen_color_rts: FxHashSet::with_capacity_and_hasher(4, FxBuildHasher),
             seen_depth_rts: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
             blit_written_rts: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
@@ -2156,6 +2180,7 @@ impl PassState {
         self.pending_depth_clear = None;
         self.pending_stencil_clear = None;
         self.pending_leading_blits.clear();
+        self.pending_scene_color_capture = false;
         // Keep the frame-scoped seen-rt and blit-written sets across a mid-frame
         // flush: the D3D9 frame continues, so the targets already drawn or
         // copied into keep their VRAM content and their first use in the
@@ -3745,6 +3770,11 @@ impl PassState {
             (0, 0, self.current_color_size.0, self.current_color_size.1)
         };
         let leading_blits = core::mem::take(&mut self.pending_leading_blits);
+        // A queued scene-colour capture rides the next pass that has a colour
+        // attachment to copy. A depth-only half leaves it queued for the inner
+        // pass `open_pass` pushes next.
+        let capture_scene_color =
+            attach_color && core::mem::take(&mut self.pending_scene_color_capture);
 
         // Rule A (FIRST_USE_DONTCARE) is only safe when the new pass
         // will WRITE the entire attachment — otherwise `DontCare` lets
@@ -3940,6 +3970,7 @@ impl PassState {
             color_flags: PassColorFlags::empty(),
             color_clear_quad_ranges: Vec::new(),
             extra_color,
+            capture_scene_color,
         };
         if !attach_depth {
             // Nothing about a depth surface the pass does not attach applies.
@@ -4099,6 +4130,8 @@ impl PassState {
             color_flags,
             color_clear_quad_ranges: Vec::new(),
             extra_color: [PassColorAttachment::NONE; 3],
+            // An upload pass is part of the frame's prefix, never the scene's colour.
+            capture_scene_color: false,
         };
         let pass_index = if ORDERED {
             self.passes.len()
@@ -4161,6 +4194,17 @@ impl PassState {
         }
         self.note_stencil_blit(&blit);
         self.pending_leading_blits.push(blit);
+    }
+
+    /// Queue a scene-colour capture for the next pass to open.
+    ///
+    /// The submit path copies that pass's colour attachment into the frame's
+    /// scene-colour snapshot before the pass's first command, so the snapshot
+    /// holds what the passes before it drew and not the overlay this one is
+    /// about. [`Self::ensure_pass_open`] drains the flag into that pass, and
+    /// the pass rules treat the pass it lands on as a barrier.
+    pub const fn queue_scene_color_capture(&mut self) {
+        self.pending_scene_color_capture = true;
     }
 
     /// Queue `blit` after everything D3D9 ordered before it, clears included.
@@ -4323,6 +4367,9 @@ impl PassState {
             color_flags: PassColorFlags::empty(),
             color_clear_quad_ranges: Vec::new(),
             extra_color: core::array::from_fn(|_| PassColorAttachment::NONE),
+            // A depth-only pass has no colour to copy; a queued capture waits
+            // for the pass `open_pass` pushes after it.
+            capture_scene_color: false,
         });
         self.current_pass_closed = true;
         self.seen_depth_rts.insert(depth_texture);
@@ -5316,7 +5363,7 @@ impl PassState {
         }
         for pass in &mut self.passes {
             let has_draw = pass.commands.iter().any(Command::is_draw);
-            if has_draw || !pass.leading_blits.is_empty() {
+            if has_draw || !pass.leading_blits.is_empty() || pass.capture_scene_color {
                 continue;
             }
             for attachment in pass.extra_color.iter_mut().filter(|a| a.is_bound()) {
@@ -5538,7 +5585,7 @@ impl PassState {
         let before = self.passes.len();
         self.passes.retain_mut(|p| {
             let has_draw = p.commands.iter().any(Command::is_draw);
-            if has_draw || !p.leading_blits.is_empty() {
+            if has_draw || !p.leading_blits.is_empty() || p.capture_scene_color {
                 return true;
             }
             let keep = p.color_written_without_draws()
@@ -5776,7 +5823,9 @@ impl PassState {
         let mut i = 0;
         while i < self.passes.len() {
             let p = &self.passes[i];
-            let has_draw = !p.leading_blits.is_empty() || p.commands.iter().any(Command::is_draw);
+            let has_draw = !p.leading_blits.is_empty()
+                || p.capture_scene_color
+                || p.commands.iter().any(Command::is_draw);
             // Any colour target of the pass with a Clear makes the colour
             // side a candidate; the whole set then moves together.
             let needs_color = !has_draw
@@ -5879,6 +5928,11 @@ impl PassState {
         };
         for j in (start + 1)..self.passes.len() {
             let cand = &self.passes[j];
+            // A scene-colour capture copies what the clear left, so moving the
+            // clear past it would change the snapshot.
+            if cand.capture_scene_color {
+                return None;
+            }
             // Intervening read on a side we care about kills the merge.
             if needs_color
                 && pass_reads_texture(
@@ -6181,6 +6235,7 @@ impl PassState {
                     let (slot, rt) = (attachment.slot, attachment.texture);
                     let key = (rt, attachment.subresource);
                     if let Some(&(next, next_slot)) = next_color_use.get(&key)
+                        && !self.passes[next].capture_scene_color
                         && matches!(
                             self.passes[next].color_load_of(next_slot),
                             ColorLoad::Clear { .. }
@@ -6599,6 +6654,9 @@ fn merge_join(
     if !attachments_match(prev, next)
         || prev.visibility_buffer != next.visibility_buffer
         || !next.leading_blits.is_empty()
+        // The scene-colour capture copies `next`'s colour before it draws, so
+        // a join would move that copy past `prev`'s commands.
+        || next.capture_scene_color
         || !color_carries_over(prev, next)
         || !depth_carries_over(prev, next)
     {
@@ -7000,6 +7058,7 @@ fn blit_effect_on(
 /// alone can only improve on.
 fn dead_clear_candidate(pass: &Pass) -> Option<ClearedTargets> {
     if !pass.leading_blits.is_empty()
+        || pass.capture_scene_color
         || pass.has_counting_visibility
         || pass.commands.iter().any(Command::is_draw)
         || !pass.color_resolve_texture.is_null()

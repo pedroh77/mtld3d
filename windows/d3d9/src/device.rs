@@ -378,6 +378,28 @@ bitflags::bitflags! {
     }
 }
 
+/// Where the frame's pre-HUD scene colour has come from, and whether it was taken.
+///
+/// The capture belongs at the first draw that would paint over the scene, and
+/// nothing in a D3D9 command says which draw that is. The tracker separates the
+/// scene from the overlay by what the passes touched: a draw with depth writes
+/// into the back buffer is 3D, a draw that samples a render target at least
+/// half the back buffer's size is compositing the scene a scaled pass left, and
+/// a draw into the back buffer after either, with depth off, is the overlay.
+/// The capture is queued for that last one, so its pass copies the colour the
+/// scene's passes left before the overlay's first draw.
+#[derive(Default)]
+struct SceneColorTracker {
+    /// Whether any draw of this frame rendered with depth testing into the back buffer.
+    had_depth_draw: bool,
+    /// Whether a draw composited a scene-sized render target onto the back buffer.
+    backbuffer_has_scene_from_rt: bool,
+    /// Whether a draw rendered 3D geometry straight into the back buffer.
+    backbuffer_has_direct_3d: bool,
+    /// Whether this frame has already queued its capture.
+    captured_this_frame: bool,
+}
+
 pub struct DeviceInner {
     // Metal handles / presentation.
     device_handle: MetalHandle<MTLDeviceKind>,
@@ -788,6 +810,11 @@ pub struct DeviceInner {
     /// Written at `Present` and by the draws and clears `device/temporal.rs` records.
     temporal: mtld3d_core::temporal::TemporalFrameState,
     temporal_output: Option<self::temporal::TemporalUpscaleOutput>,
+    /// Where the pre-HUD scene-colour capture stands in this frame.
+    ///
+    /// Written by `track_scene_color_capture` before each draw and by
+    /// `StretchRect` into the back buffer, read at `Present`.
+    scene_color_tracker: SceneColorTracker,
     /// Live `IDirect3DTexture9` objects.
     ///
     /// Populated in `texture_create` after `Box::into_raw`; entries removed in
@@ -2330,6 +2357,9 @@ impl DeviceInner {
             &mtld3d_core::temporal::temporal_config(),
             self.temporal_scene_scale.is_some(),
         );
+        // The next frame starts its scene-colour search from scratch, so a
+        // capture this frame queued cannot carry over into it.
+        self.scene_color_tracker = SceneColorTracker::default();
         self.frame_dump_present(crate::capture::take_request(), seq);
         drop(stall);
         // What winemac's `nextDrawable` override did on every present, done
@@ -3161,6 +3191,9 @@ impl DeviceInner {
         }
         self.last_depth_binding = None;
         self.flags.remove(DeviceFlags::DEPTH_EXPLICITLY_UNBOUND);
+        // The new targets start a fresh scene: nothing of the old back buffer's
+        // draws describes what the next frame's first HUD draw paints over.
+        self.scene_color_tracker = SceneColorTracker::default();
     }
 
     /// What an extended device's `Reset` changes: its targets and the viewport's extent.
@@ -3880,6 +3913,7 @@ impl Direct3DDevice9 {
                 info.temporal_scene_scale.is_some(),
             ),
             temporal_output: None,
+            scene_color_tracker: SceneColorTracker::default(),
             live_textures: Mutex::new(rustc_hash::FxHashMap::default()),
             departed_textures: DepartedTextures::default(),
             retired_while_failed: Vec::new(),

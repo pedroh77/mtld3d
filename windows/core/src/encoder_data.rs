@@ -536,6 +536,13 @@ pub struct SetTemporalDrawOp {
     pub mip_bias: f32,
 }
 
+/// Snapshot the frame's scene colour before the next pass draws over it.
+///
+/// Carries nothing: the pass it closes and the pass it opens are the frame's
+/// own, and the submit path reads the colour attachment from them. Queued by
+/// the device at the first draw that could paint the HUD over the scene.
+pub struct CaptureSceneColorOp;
+
 /// One temporal upscale of the scaled scene, ordered between two application passes.
 ///
 /// The textures are 64-bit [`mtld3d_shared::MetalHandle`]s, zero for an absent slot: the scene
@@ -862,6 +869,7 @@ pub enum Op {
     StageUpload(StageUploadOp),
     /// Boxed: the camera matrices make this the largest control a rejected frame can retain.
     TemporalUpscaleScene(Box<TemporalUpscaleSceneOp>),
+    CaptureSceneColor(CaptureSceneColorOp),
 }
 
 bitflags::bitflags! {

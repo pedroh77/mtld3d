@@ -129,6 +129,52 @@ impl Drop for DepthCapture {
     }
 }
 
+/// The frame's pre-HUD scene colour, one per device.
+///
+/// The colour sibling of [`DepthCapture`]: a pass flagged `capture_scene_color`
+/// has its colour attachment blitted into the current slot, and the packet of
+/// the frame that presents carries that snapshot to the present hook. Only the
+/// submit path touches it, under the device's lock, and only while
+/// [`super::presenter::scene_color_capture_enabled`] is on.
+pub struct SceneColorCapture {
+    /// The snapshot textures, private and sampleable, allocated when a copy needs them.
+    pub slots: [MetalHandle<MTLTextureKind>; DEPTH_SNAPSHOT_SLOTS],
+    /// The slot this frame's copy goes to; advances once per presented frame.
+    pub slot_index: usize,
+    /// Whether `slots[slot_index]` holds this frame's snapshot.
+    pub has_snapshot: bool,
+}
+
+impl Default for SceneColorCapture {
+    fn default() -> Self {
+        Self {
+            slots: [MetalHandle::NULL; DEPTH_SNAPSHOT_SLOTS],
+            slot_index: 0,
+            has_snapshot: false,
+        }
+    }
+}
+
+impl SceneColorCapture {
+    /// Clear the per-frame state, keeping the slot this frame copied into.
+    ///
+    /// Called once the present packet took the snapshot, so no flag outlives
+    /// the frame that set it.
+    pub const fn reset_frame(&mut self) {
+        self.has_snapshot = false;
+    }
+}
+
+impl Drop for SceneColorCapture {
+    fn drop(&mut self) {
+        for slot in self.slots {
+            // SAFETY: each slot holds the retain its snapshot took; the packets
+            // and command buffers that read it hold their own.
+            unsafe { slot.release_retain() };
+        }
+    }
+}
+
 /// Everything one device owns on the unix side.
 pub struct DeviceRecord {
     /// One retain on the device's `MTLCommandQueue`, held for the record's life.
@@ -154,6 +200,8 @@ pub struct DeviceRecord {
     gpu_time: GpuTime,
     /// The scene depth capture for the present hook, locked like the ring.
     depth_capture: Mutex<DepthCapture>,
+    /// The pre-HUD scene colour capture for the present hook, locked like the depth one.
+    scene_color_capture: Mutex<SceneColorCapture>,
 }
 
 impl Drop for DeviceRecord {
@@ -184,6 +232,7 @@ impl DeviceRecord {
             depth_planes: Mutex::new(PlanePool::default()),
             gpu_time: GpuTime::new(),
             depth_capture: Mutex::new(DepthCapture::default()),
+            scene_color_capture: Mutex::new(SceneColorCapture::default()),
         })
     }
 
@@ -239,6 +288,13 @@ impl DeviceRecord {
     /// The device's scene depth capture, for the length of one submission.
     pub fn depth_capture(&self) -> MutexGuard<'_, DepthCapture> {
         self.depth_capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device's pre-HUD scene colour capture, for the length of one submission.
+    pub fn scene_color_capture(&self) -> MutexGuard<'_, SceneColorCapture> {
+        self.scene_color_capture
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }

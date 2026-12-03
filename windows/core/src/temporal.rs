@@ -98,6 +98,8 @@ static CONFIG: Mutex<Mtld3dTemporalConfig> = Mutex::new(Mtld3dTemporalConfig::DE
 /// The provider's function pointer, or 0 when none is registered.
 static CAMERA_PROVIDER: AtomicUsize = AtomicUsize::new(0);
 static SCENE_CAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether the device snapshots the scene colour before the HUD.
+static SCENE_COLOR_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn config_guard() -> MutexGuard<'static, Mtld3dTemporalConfig> {
     // A poisoned lock still holds plain-old-data, so keep using it.
@@ -193,6 +195,21 @@ pub fn set_scene_cas_active(active: bool) {
 #[must_use]
 pub fn scene_cas_active() -> bool {
     SCENE_CAS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Record whether the device snapshots the scene colour before the HUD.
+///
+/// On, the device queues a scene-colour capture at the first draw that could
+/// paint over the scene, and the submit path copies the colour attachment out
+/// before that pass encodes.
+pub fn set_scene_color_capture_enabled(enabled: bool) {
+    SCENE_COLOR_CAPTURE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether the device snapshots the scene colour before the HUD.
+#[must_use]
+pub fn scene_color_capture_enabled() -> bool {
+    SCENE_COLOR_CAPTURE_ENABLED.load(Ordering::Acquire)
 }
 
 /// The Halton sequence value of `index` in `base`, in `[0, 1)`.

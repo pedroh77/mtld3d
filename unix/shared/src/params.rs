@@ -590,10 +590,10 @@ pub struct PassDescriptor {
     pub leading_blits_count: u32,                   // in
     /// Color and depth subresource flags.
     ///
-    /// Bit 0 is unassigned. Bits 1..11 carry the color attachment slice, wide
-    /// enough for every depth plane of a volume, bits 12..15 its mip level and
-    /// bits 16..19 the depth attachment's mip level. Ordinary 2D level-zero
-    /// passes therefore carry 0.
+    /// Bit 0 is [`Self::SCENE_COLOR_CAPTURE`]. Bits 1..11 carry the color
+    /// attachment slice, wide enough for every depth plane of a volume, bits
+    /// 12..15 its mip level and bits 16..19 the depth attachment's mip level.
+    /// Ordinary 2D level-zero passes therefore carry 0.
     pub pass_flags: u32, // in
     /// Keeps the `u32` run even, so `extra_color` needs no implicit padding.
     pub reserved: u32,
@@ -610,6 +610,12 @@ impl PassDescriptor {
     const COLOR_SLICE_SHIFT: u32 = 1;
     const COLOR_LEVEL_SHIFT: u32 = 12;
     const DEPTH_LEVEL_SHIFT: u32 = 16;
+    /// `pass_flags` bit asking the submit path to snapshot this pass's colour.
+    ///
+    /// Set on the first pass that follows a `CaptureSceneColor` control, so
+    /// the frame's scene colour — everything drawn before the HUD — is copied
+    /// out before that pass's draws land.
+    pub const SCENE_COLOR_CAPTURE: u32 = 1 << 0;
     /// Largest color attachment slice `pass_flags` carries.
     ///
     /// Eleven bits: an upload pass addresses each depth plane of a volume,
@@ -640,6 +646,26 @@ impl PassDescriptor {
     #[must_use]
     pub const fn color_level(&self) -> u32 {
         (self.pass_flags >> Self::COLOR_LEVEL_SHIFT) & 0xf
+    }
+
+    /// Whether the submit path snapshots this pass's colour attachment.
+    #[must_use]
+    pub const fn capture_scene_color(&self) -> bool {
+        (self.pass_flags & Self::SCENE_COLOR_CAPTURE) != 0
+    }
+
+    /// Ask the submit path to snapshot this pass's colour attachment, or not.
+    #[must_use]
+    pub const fn with_scene_color_capture(self, enabled: bool) -> Self {
+        let flags = if enabled {
+            self.pass_flags | Self::SCENE_COLOR_CAPTURE
+        } else {
+            self.pass_flags & !Self::SCENE_COLOR_CAPTURE
+        };
+        Self {
+            pass_flags: flags,
+            ..self
+        }
     }
 }
 

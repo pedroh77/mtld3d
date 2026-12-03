@@ -44,7 +44,10 @@ use crate::{
         macdrv::attachment,
         null_texture,
         presenter::PresentPacket,
-        record::{DEPTH_SNAPSHOT_SLOTS, DepthCapture, DeviceRecord, is_scene_depth_candidate},
+        record::{
+            DEPTH_SNAPSHOT_SLOTS, DepthCapture, DeviceRecord, SceneColorCapture,
+            is_scene_depth_candidate,
+        },
         submission::{FrameSubmission, SubmissionOutcome, SubmitDescription, TemporalUpscaleStep},
         texture::{mtl_pixel_format, new_texture},
         transient::{SubmitStamp, UploadRing},
@@ -691,6 +694,9 @@ fn encode_frame(
         0
     };
     ctx.stamp = stamp;
+    // Off, the pre-HUD scene colour capture costs this one atomic load and nothing more.
+    let mut scene_color_capture =
+        super::presenter::scene_color_capture_enabled().then(|| record.scene_color_capture());
     // Off, the scene depth capture costs this one atomic load and nothing more.
     let mut depth_capture =
         super::presenter::depth_capture_enabled().then(|| record.depth_capture());
@@ -728,6 +734,11 @@ fn encode_frame(
                 &mut pending_upscales,
             ) {
                 return false;
+            }
+            if let Some(capture) = scene_color_capture.as_deref_mut()
+                && pass.capture_scene_color()
+            {
+                snapshot_scene_color(ctx.device, &cmd_buf, pass, capture);
             }
             let scene_depth = depth_capture.as_deref_mut().is_some_and(|capture| {
                 capture_depth_before_pass(ctx.device, &cmd_buf, pass, capture)
@@ -811,6 +822,20 @@ fn encode_frame(
             capture.active_draws = 0;
         }
     }
+    // The pre-HUD scene colour settles with the frame's present: the packet
+    // carries the snapshot the flagged pass copied, then the next slot takes
+    // the frame after. A mid-frame flush (no packet) keeps `has_snapshot`, so a
+    // snapshot taken before the flush still reaches the present that follows.
+    if let Some(capture) = scene_color_capture.as_deref_mut()
+        && let Some(packet) = packet.as_mut()
+        && capture.has_snapshot
+        && let Some(snapshot) = capture.slots[capture.slot_index].into_retained()
+    {
+        packet.set_scene_color(snapshot);
+        capture.slot_index = (capture.slot_index + 1) % DEPTH_SNAPSHOT_SLOTS;
+        capture.reset_frame();
+    }
+    drop(scene_color_capture);
     drop(depth_capture);
 
     // Everything is encoded and nothing has committed: settle what the
@@ -2905,6 +2930,123 @@ fn blit_depth_into_slot(
     blit.endEncoding();
     capture.has_snapshot = true;
     true
+}
+
+/// Copy the colour attachment of a scene-colour pass into this frame's slot.
+///
+/// The pass carries `capture_scene_color`, so the copy runs before the pass's
+/// first command and holds what the passes before it drew. The source is the
+/// pass's resolve target when it has one, since the multisampled companion is
+/// not something the capture can read across formats, and the colour
+/// attachment otherwise.
+fn snapshot_scene_color(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    pass: &PassDescriptor,
+    capture: &mut SceneColorCapture,
+) {
+    let src_handle = if pass.color_resolve_texture.is_null() {
+        pass.color_texture
+    } else {
+        pass.color_resolve_texture
+    };
+    let Some(src) = src_handle.into_retained() else {
+        return;
+    };
+    // A multisampled attachment with no resolve target cannot be copied into a
+    // single-sample slot; that frame goes without a scene colour.
+    if src.sampleCount() != 1 {
+        return;
+    }
+    blit_scene_color_into_slot(device, cmd_buf, &src, capture);
+}
+
+/// Copy `src` into the current slot, allocating the slot when it does not fit.
+///
+/// The copy is a blit of the whole level 0 into `cmd_buf`, so it runs after the
+/// render passes encoded before it. The slot is a private, sampleable,
+/// single-sample texture with the source's format and extent, since a
+/// multisampled source could not be blitted byte for byte into a sampleable
+/// one.
+fn blit_scene_color_into_slot(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    src: &ProtocolObject<dyn MTLTexture>,
+    capture: &mut SceneColorCapture,
+) -> bool {
+    let index = capture.slot_index;
+    let (width, height) = (src.width(), src.height());
+    let format = src.pixelFormat();
+    let fits = capture.slots[index].into_retained().is_some_and(|slot| {
+        slot.width() == width && slot.height() == height && slot.pixelFormat() == format
+    });
+    if !fits {
+        let Some(texture) = new_scene_color_snapshot(device, src) else {
+            mtld3d_shared::log_once_warn!(
+                target: LOG_TARGET,
+                "presenter: no scene colour snapshot could be allocated ({format:?}, {width}x{height})",
+            );
+            return false;
+        };
+        let previous = core::mem::replace(&mut capture.slots[index], texture);
+        // SAFETY: the previous slot held the retain its snapshot took; packets
+        // and command buffers that read it keep their own.
+        unsafe { previous.release_retain() };
+    }
+    let Some(dst) = capture.slots[index].into_retained() else {
+        return false;
+    };
+    let Some(blit) = cmd_buf.blitCommandEncoder() else {
+        mtld3d_shared::log_once_warn!(
+            target: LOG_TARGET,
+            "presenter: blitCommandEncoder() returned nil for a scene colour snapshot",
+        );
+        return false;
+    };
+    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+    let size = MTLSize {
+        width,
+        height,
+        depth: 1,
+    };
+    // SAFETY: objc2 typed binding; both textures are live with the same format
+    // and extent, and the region is the whole of level 0.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            src, 0, 0, origin, size, &dst, 0, 0, origin,
+        );
+    }
+    blit.endEncoding();
+    capture.has_snapshot = true;
+    true
+}
+
+/// A private, sampleable, single-sample texture shaped like `src`, for a scene colour snapshot.
+fn new_scene_color_snapshot(
+    device: &ProtocolObject<dyn MTLDevice>,
+    src: &ProtocolObject<dyn MTLTexture>,
+) -> Option<MetalHandle<MTLTextureKind>> {
+    // SAFETY: objc2 typed binding; class-method constructor on
+    // `MTLTextureDescriptor` returns a freshly autoreleased descriptor.
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            src.pixelFormat(),
+            src.width(),
+            src.height(),
+            false,
+        )
+    };
+    // A multisampled colour attachment resolves into its single-sample target
+    // or is copied from the base texture, so the slot is never multisampled.
+    desc.setTextureType(MTLTextureType::Type2D);
+    desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
+    desc.setStorageMode(MTLStorageMode::Private);
+    let texture = new_texture(device, &desc, "mtld3d-scene-color-snapshot")?;
+    let label = objc2_foundation::NSString::from_str("mtld3d-scene-color-snapshot");
+    texture.setLabel(Some(&label));
+    // SAFETY: `Retained::into_raw` transfers the retain; the capture releases
+    // it when the slot is replaced or the device's record drops.
+    Some(unsafe { MetalHandle::<MTLTextureKind>::new(Retained::into_raw(texture) as u64) })
 }
 
 /// A private, sampleable texture shaped like `src`, for a scene depth snapshot.
