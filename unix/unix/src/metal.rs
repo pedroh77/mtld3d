@@ -49,8 +49,9 @@ pub use macdrv::{
 pub use mtld3d_shared::perf::init_tracking_enabled;
 pub use pipeline::{create_render_pipeline, destroy_render_pipeline};
 pub use presenter::{
-    PresentHookFn, current_present_depth, current_present_scene_color, set_depth_capture_enabled,
-    set_present_hook, set_scene_color_capture_enabled, set_wait_policy, wait_for_present_idle,
+    PresentHookFn, PresentTemporalInfo, current_present_depth, current_present_scene_color,
+    current_present_temporal_info, set_depth_capture_enabled, set_present_hook,
+    set_scene_color_capture_enabled, set_wait_policy, wait_for_present_idle,
 };
 pub use record::DeviceRecord;
 pub use sampler::{create_sampler_state, destroy_sampler_state};

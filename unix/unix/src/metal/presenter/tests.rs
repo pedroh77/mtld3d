@@ -32,6 +32,7 @@ fn packet(seq: u64, slot: Option<usize>) -> PresentPacket {
         mark: None,
         depth: MetalHandle::NULL,
         scene_color: MetalHandle::NULL,
+        temporal: None,
         ready_at: Instant::now(),
     }
 }

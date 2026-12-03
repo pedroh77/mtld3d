@@ -23,7 +23,7 @@ use objc2_metal_fx::{
     MTLFXTemporalScalerDescriptor,
 };
 
-use super::{handle::IntoRetained, submission::TemporalUpscaleStep};
+use super::{handle::IntoRetained, presenter::PresentTemporal, submission::TemporalUpscaleStep};
 use crate::LOG_TARGET;
 
 /// MSL compute kernels for temporal motion vectors, reactive-mask dilation, and scene-only CAS.
@@ -366,6 +366,8 @@ struct CachedTemporalState {
     stencil_view: Option<(u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
     dummy_stencil: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     dummy_reactive: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The temporal scaler the last encoded frame ran, taken by the submit that presents it.
+    last_present: Option<PresentTemporal>,
 }
 
 // SAFETY: Access is serialized by the `Mutex` inside `TemporalUpscalerCache`; Metal textures
@@ -383,6 +385,7 @@ impl CachedTemporalState {
             stencil_view: None,
             dummy_stencil: None,
             dummy_reactive: None,
+            last_present: None,
         }
     }
 
@@ -395,6 +398,7 @@ impl CachedTemporalState {
         self.stencil_view = None;
         self.dummy_stencil = None;
         self.dummy_reactive = None;
+        self.last_present = None;
     }
 }
 
@@ -421,6 +425,19 @@ impl TemporalUpscalerCache {
     pub fn retire(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.clear();
+        }
+    }
+
+    /// The temporal-scaler record the last encoded frame left for its present, if any.
+    ///
+    /// Taken rather than read: the record belongs to the one present it describes,
+    /// so a frame that runs the temporal scaler hands it over once and a frame that
+    /// does not leaves the slot empty.
+    #[must_use]
+    pub fn take_last_present(&self) -> Option<PresentTemporal> {
+        match self.state.lock() {
+            Ok(mut guard) => guard.last_present.take(),
+            Err(poisoned) => poisoned.into_inner().last_present.take(),
         }
     }
 
@@ -639,6 +656,15 @@ impl TemporalUpscalerCache {
                             scaler.setReactiveMaskTexture(None);
                         }
                         upscaled = true;
+                        state.last_present = Some(PresentTemporal::from_retained(
+                            scaler.clone(),
+                            u32::try_from(iw).unwrap_or(0),
+                            u32::try_from(ih).unwrap_or(0),
+                            u32::try_from(ow).unwrap_or(0),
+                            u32::try_from(oh).unwrap_or(0),
+                            step.jitter_x,
+                            step.jitter_y,
+                        ));
                     }
                 }
             }
@@ -652,6 +678,9 @@ impl TemporalUpscalerCache {
                 &src_color,
                 scaler_output,
             );
+            // Whatever this frame ran, it ran no temporal scaler: a present
+            // behind it must not hand its host a stale one.
+            state.last_present = None;
         }
 
         if !upscaled {

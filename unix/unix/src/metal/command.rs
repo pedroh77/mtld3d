@@ -863,6 +863,11 @@ fn encode_frame(
         .note_submission(params.submit_seq, pacing);
     if let Some(packet) = packet.as_mut() {
         packet.set_mark(mark);
+        // The temporal scaler this frame ran, for the phase-0 present hook. A
+        // mid-frame flush (no packet) leaves it for the submission that presents.
+        if let Some(temporal) = record.temporal().take_last_present() {
+            packet.set_temporal(temporal);
+        }
     }
 
     // Spans the frame buffer's handler install and both commits.
