@@ -25,9 +25,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    PACKED_MODE_HZ_MAX, PresentClock, PresentPacing, ScreenPixels, backing_pixels, host_seconds_at,
-    micro_hz, min_present_duration, mode_rate_left_to_the_panel, mode_refresh_periods, pack_pacing,
-    unpack_pacing,
+    PACKED_MODE_HZ_MAX, PresentClock, PresentPacing, ScreenPixels, VSYNC_MARGIN_SEC,
+    backing_pixels, host_seconds_at, micro_hz, min_present_duration, mode_rate_left_to_the_panel,
+    mode_refresh_periods, pack_pacing, unpack_pacing,
 };
 
 /// A 1470x956 "looks like" mode on a 2560x1664 panel: its frame in points.
@@ -142,7 +142,7 @@ fn vsync_only_paces_at_panel_rate() {
         mode_hz: 0,
     };
     let d = min_present_duration(120.0, &pacing);
-    assert_eq!(d.to_bits(), (1.0_f64 / 120.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 120.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn cap_only_bounds_the_free_run() {
         mode_hz: 0,
     };
     let d = min_present_duration(120.0, &pacing);
-    assert_eq!(d.to_bits(), (1.0_f64 / 30.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 30.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn lower_rate_wins_when_both_active() {
         mode_hz: 0,
     };
     let d = min_present_duration(120.0, &below_panel);
-    assert_eq!(d.to_bits(), (1.0_f64 / 60.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 60.0 - VSYNC_MARGIN_SEC).to_bits());
 
     let above_panel = PresentPacing {
         vsync_requested: true,
@@ -172,7 +172,36 @@ fn lower_rate_wins_when_both_active() {
         mode_hz: 0,
     };
     let d = min_present_duration(120.0, &above_panel);
-    assert_eq!(d.to_bits(), (1.0_f64 / 120.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 120.0 - VSYNC_MARGIN_SEC).to_bits());
+}
+
+#[test]
+fn a_cap_on_a_refresh_boundary_stays_inside_its_period() {
+    // 60 FPS on 60 Hz and on 120 Hz, 30 FPS on 60 Hz: each a whole number of refreshes.
+    for (panel, fps) in [(60.0, 60_u32), (120.0, 60), (60.0, 30), (240.0, 120)] {
+        let pacing = PresentPacing {
+            vsync_requested: true,
+            max_fps: fps,
+        };
+        let d = min_present_duration(panel, &pacing);
+        let exact = 1.0 / f64::from(fps);
+        assert!(
+            d < exact,
+            "{fps} FPS on {panel} Hz must sit inside its period"
+        );
+        assert!((exact - d - VSYNC_MARGIN_SEC).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_cap_off_the_refresh_grid_is_left_alone() {
+    // 80 FPS on a 120 Hz ProMotion panel is not a whole number of refreshes.
+    let pacing = PresentPacing {
+        vsync_requested: true,
+        max_fps: 80,
+    };
+    let d = min_present_duration(120.0, &pacing);
+    assert_eq!(d.to_bits(), (1.0_f64 / 80.0).to_bits());
 }
 
 #[test]
@@ -215,20 +244,32 @@ fn period_bits(hz: f64) -> u64 {
     (1.0_f64 / hz).to_bits()
 }
 
+/// `1 / hz` as bits, shortened by the margin a duration on that refresh boundary takes off.
+fn inside_bits(hz: f64) -> u64 {
+    (1.0_f64 / hz - VSYNC_MARGIN_SEC).to_bits()
+}
+
 #[test]
 fn a_mode_rate_the_panel_is_a_whole_multiple_of_paces_every_nth_refresh() {
-    for (panel, mode, paced) in [
-        (120.0, 60, 60.0),
-        (240.0, 60, 60.0),
-        (120.0, 59, 60.0),
-        (119.0, 60, 60.0),
-        (59.0, 30, 30.0),
-        (120.0, 40, 40.0),
-        (120.0, 24, 24.0),
+    // `on_boundary` marks the pairs whose paced rate divides the panel's, which
+    // is where the duration sits just inside its period.
+    for (panel, mode, paced, on_boundary) in [
+        (120.0, 60, 60.0, true),
+        (240.0, 60, 60.0, true),
+        (120.0, 59, 60.0, true),
+        (119.0, 60, 60.0, false),
+        (59.0, 30, 30.0, false),
+        (120.0, 40, 40.0, true),
+        (120.0, 24, 24.0, true),
     ] {
+        let expected = if on_boundary {
+            inside_bits(paced)
+        } else {
+            period_bits(paced)
+        };
         assert_eq!(
             duration_bits(panel, true, 0, mode),
-            period_bits(paced),
+            expected,
             "{mode} Hz on a {panel} Hz panel"
         );
     }
@@ -245,7 +286,7 @@ fn a_mode_rate_the_panel_is_no_whole_multiple_of_paces_at_the_panel() {
     ] {
         assert_eq!(
             duration_bits(panel, true, 0, mode),
-            period_bits(panel),
+            inside_bits(panel),
             "{mode} Hz on a {panel} Hz panel"
         );
     }
@@ -256,7 +297,7 @@ fn a_mode_rate_one_refresh_long_paces_at_the_panel() {
     for (panel, mode) in [(60.0, 60), (60.0, 59), (59.0, 60)] {
         assert_eq!(
             duration_bits(panel, true, 0, mode),
-            period_bits(panel),
+            inside_bits(panel),
             "{mode} Hz on a {panel} Hz panel"
         );
     }
@@ -264,8 +305,8 @@ fn a_mode_rate_one_refresh_long_paces_at_the_panel() {
 
 #[test]
 fn the_cap_and_the_mode_rate_pace_at_the_lower_rate() {
-    assert_eq!(duration_bits(120.0, true, 30, 60), period_bits(30.0));
-    assert_eq!(duration_bits(120.0, true, 100, 60), period_bits(60.0));
+    assert_eq!(duration_bits(120.0, true, 30, 60), inside_bits(30.0));
+    assert_eq!(duration_bits(120.0, true, 100, 60), inside_bits(60.0));
 }
 
 #[test]
