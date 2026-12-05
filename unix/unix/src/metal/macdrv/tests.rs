@@ -25,7 +25,7 @@ use super::{
     LayerMode, backing_scale_change, backing_scale_from, layer_mode_change, layer_mode_for,
     min_present_duration_change, window_change,
 };
-use crate::metal::layer::{PresentPacing, min_present_duration};
+use crate::metal::layer::{PresentPacing, VSYNC_MARGIN_SEC, min_present_duration};
 
 #[test]
 fn an_edr_panel_asks_for_the_hdr_layer() {
@@ -103,7 +103,7 @@ fn moving_onto_a_slower_panel_lengthens_the_throttle() {
     };
     let applied = min_present_duration(120.0, &pacing);
     let changed = min_present_duration_change(applied, 60.0, &pacing).expect("panel rate moved");
-    assert_eq!(changed.to_bits(), (1.0_f64 / 60.0).to_bits());
+    assert_eq!(changed.to_bits(), (1.0_f64 / 60.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn moving_onto_a_faster_panel_shortens_the_throttle() {
     };
     let applied = min_present_duration(60.0, &pacing);
     let changed = min_present_duration_change(applied, 120.0, &pacing).expect("panel rate moved");
-    assert_eq!(changed.to_bits(), (1.0_f64 / 120.0).to_bits());
+    assert_eq!(changed.to_bits(), (1.0_f64 / 120.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn a_reset_to_immediate_lifts_the_throttle() {
         max_fps: 0,
     };
     let applied = min_present_duration(60.0, &vsync);
-    assert_eq!(applied.to_bits(), (1.0_f64 / 60.0).to_bits());
+    assert_eq!(applied.to_bits(), (1.0_f64 / 60.0 - VSYNC_MARGIN_SEC).to_bits());
     let immediate = PresentPacing {
         vsync_requested: false,
         max_fps: 0,
@@ -169,7 +169,7 @@ fn a_reset_back_to_vsync_restores_the_panel_throttle() {
         max_fps: 0,
     };
     let changed = min_present_duration_change(applied, 60.0, &vsync).expect("the pacing moved");
-    assert_eq!(changed.to_bits(), (1.0_f64 / 60.0).to_bits());
+    assert_eq!(changed.to_bits(), (1.0_f64 / 60.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn a_user_cap_holds_the_throttle_through_a_vsync_flip() {
         max_fps: 30,
     };
     let applied = min_present_duration(60.0, &capped_vsync);
-    assert_eq!(applied.to_bits(), (1.0_f64 / 30.0).to_bits());
+    assert_eq!(applied.to_bits(), (1.0_f64 / 30.0 - VSYNC_MARGIN_SEC).to_bits());
     assert_eq!(
         min_present_duration_change(applied, 60.0, &capped_immediate),
         None

@@ -16,7 +16,8 @@
 //! tested where it lives, in `mtld3d_shared::render_size`.
 
 use super::{
-    PresentPacing, ScreenPixels, backing_pixels, min_present_duration, pack_pacing, unpack_pacing,
+    PresentPacing, ScreenPixels, VSYNC_MARGIN_SEC, backing_pixels, min_present_duration,
+    pack_pacing, unpack_pacing,
 };
 
 /// A 1470x956 "looks like" mode on a 2560x1664 panel: its frame in points.
@@ -32,7 +33,7 @@ fn vsync_only_paces_at_panel_rate() {
         max_fps: 0,
     };
     let d = min_present_duration(120.0, &pacing);
-    assert_eq!(d.to_bits(), (1.0_f64 / 120.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 120.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -42,7 +43,7 @@ fn cap_only_bounds_the_free_run() {
         max_fps: 30,
     };
     let d = min_present_duration(120.0, &pacing);
-    assert_eq!(d.to_bits(), (1.0_f64 / 30.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 30.0 - VSYNC_MARGIN_SEC).to_bits());
 }
 
 #[test]
@@ -52,14 +53,40 @@ fn lower_rate_wins_when_both_active() {
         max_fps: 60,
     };
     let d = min_present_duration(120.0, &below_panel);
-    assert_eq!(d.to_bits(), (1.0_f64 / 60.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 60.0 - VSYNC_MARGIN_SEC).to_bits());
 
     let above_panel = PresentPacing {
         vsync_requested: true,
         max_fps: 240,
     };
     let d = min_present_duration(120.0, &above_panel);
-    assert_eq!(d.to_bits(), (1.0_f64 / 120.0).to_bits());
+    assert_eq!(d.to_bits(), (1.0_f64 / 120.0 - VSYNC_MARGIN_SEC).to_bits());
+}
+
+#[test]
+fn a_cap_on_a_refresh_boundary_stays_inside_its_period() {
+    // 60 FPS on 60 Hz and on 120 Hz, 30 FPS on 60 Hz: each a whole number of refreshes.
+    for (panel, fps) in [(60.0, 60_u32), (120.0, 60), (60.0, 30), (240.0, 120)] {
+        let pacing = PresentPacing {
+            vsync_requested: true,
+            max_fps: fps,
+        };
+        let d = min_present_duration(panel, &pacing);
+        let exact = 1.0 / f64::from(fps);
+        assert!(d < exact, "{fps} FPS on {panel} Hz must sit inside its period");
+        assert!((exact - d - VSYNC_MARGIN_SEC).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_cap_off_the_refresh_grid_is_left_alone() {
+    // 80 FPS on a 120 Hz ProMotion panel is not a whole number of refreshes.
+    let pacing = PresentPacing {
+        vsync_requested: true,
+        max_fps: 80,
+    };
+    let d = min_present_duration(120.0, &pacing);
+    assert_eq!(d.to_bits(), (1.0_f64 / 80.0).to_bits());
 }
 
 #[test]

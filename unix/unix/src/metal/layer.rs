@@ -57,7 +57,42 @@ pub fn min_present_duration(panel_max_hz: f64, pacing: &PresentPacing) -> f64 {
     } else {
         0.0
     };
-    vsync_duration.max(cap_duration)
+    let duration = vsync_duration.max(cap_duration);
+    if panel_max_hz > 0.0 {
+        with_vsync_margin(duration, panel_max_hz)
+    } else {
+        duration
+    }
+}
+
+/// Margin taken off a present duration that lands on a refresh boundary of the panel.
+pub const VSYNC_MARGIN_SEC: f64 = 0.0005;
+
+/// Shorten `duration` by [`VSYNC_MARGIN_SEC`] when it sits on a vsync boundary of the panel.
+///
+/// `presentDrawable:afterMinimumDuration:` holds a drawable until the duration
+/// has passed since the previous present reached the screen. A duration of
+/// exactly `1 / fps`, where `fps` divides the panel rate (60 on a 120 Hz
+/// panel, 30 on a 60 Hz one) or half of it, equals a whole number of refresh
+/// periods. Scheduling jitter then lands a present just after the boundary
+/// and the display holds it one more refresh: 60 FPS becomes 30 (or 40), and
+/// the next present counts from that late one so the lock sustains itself
+/// until the pipeline drains (opening a menu, a loading screen). Landing the
+/// duration just inside the period keeps every present on its intended refresh.
+fn with_vsync_margin(duration: f64, panel_max_hz: f64) -> f64 {
+    if duration <= 0.002 || duration <= VSYNC_MARGIN_SEC {
+        return duration;
+    }
+    let fps = 1.0 / duration;
+    let on_boundary = |rate: f64| {
+        let ratio = rate / fps;
+        ratio >= 1.0 - 1e-6 && (ratio - ratio.round()).abs() < 1e-6
+    };
+    if on_boundary(panel_max_hz) || on_boundary(panel_max_hz / 2.0) {
+        duration - VSYNC_MARGIN_SEC
+    } else {
+        duration
+    }
 }
 
 /// Fold a [`PresentPacing`] into the one word an attachment record holds for it.
