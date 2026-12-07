@@ -182,6 +182,7 @@ fn a_cap_on_a_refresh_boundary_stays_inside_its_period() {
         let pacing = PresentPacing {
             vsync_requested: true,
             max_fps: fps,
+            mode_hz: 0,
         };
         let d = min_present_duration(panel, &pacing);
         let exact = 1.0 / f64::from(fps);
@@ -199,6 +200,7 @@ fn a_cap_off_the_refresh_grid_is_left_alone() {
     let pacing = PresentPacing {
         vsync_requested: true,
         max_fps: 80,
+        mode_hz: 0,
     };
     let d = min_present_duration(120.0, &pacing);
     assert_eq!(d.to_bits(), (1.0_f64 / 80.0).to_bits());

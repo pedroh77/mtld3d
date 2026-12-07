@@ -143,6 +143,7 @@ fn a_resize_while_the_show_thread_waits_leaves_present_on_its_pace() {
         mark: None,
         depth: MetalHandle::NULL,
         scene_color: MetalHandle::NULL,
+        temporal: None,
         ready_at: Instant::now(),
     });
     let started = AtomicBool::new(false);

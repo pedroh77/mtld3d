@@ -419,14 +419,23 @@ bitflags::bitflags! {
 /// scene's passes left before the overlay's first draw.
 #[derive(Default)]
 struct SceneColorTracker {
-    /// Whether any draw of this frame rendered with depth testing into the back buffer.
-    had_depth_draw: bool,
-    /// Whether a draw composited a scene-sized render target onto the back buffer.
-    backbuffer_has_scene_from_rt: bool,
-    /// Whether a draw rendered 3D geometry straight into the back buffer.
-    backbuffer_has_direct_3d: bool,
-    /// Whether this frame has already queued its capture.
-    captured_this_frame: bool,
+    /// The frame's scene-colour search, one bit per fact the tracker records.
+    flags: SceneColorTrackerFlags,
+}
+
+bitflags::bitflags! {
+    /// What the frame's scene-colour search has seen so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct SceneColorTrackerFlags: u8 {
+        /// A draw of this frame rendered with depth testing into the back buffer.
+        const HAD_DEPTH_DRAW = 1 << 0;
+        /// A draw composited a scene-sized render target onto the back buffer.
+        const BACKBUFFER_HAS_SCENE_FROM_RT = 1 << 1;
+        /// A draw rendered 3D geometry straight into the back buffer.
+        const BACKBUFFER_HAS_DIRECT_3D = 1 << 2;
+        /// This frame has already queued its capture.
+        const CAPTURED_THIS_FRAME = 1 << 3;
+    }
 }
 
 pub struct DeviceInner {
@@ -835,6 +844,14 @@ pub struct DeviceInner {
     /// Written by `track_scene_color_capture` before each draw and by
     /// `StretchRect` into the back buffer, read at `Present`.
     scene_color_tracker: SceneColorTracker,
+    /// The world camera this frame keeps for the pre-HUD scene hook.
+    ///
+    /// Saved at the frame's depth-only clear (or at the capture point) by
+    /// `track_scene_color_capture` while
+    /// [`mtld3d_core::temporal::scene_hook_enabled`] is on, handed to the frame
+    /// that the next `Present` submits, and cleared there. `None` while the
+    /// hook is off, which costs the per-draw path nothing but one atomic load.
+    scene_hook_camera: Option<mtld3d_core::encoder_data::SceneCameraPayload>,
     /// Live `IDirect3DTexture9` objects.
     ///
     /// Populated in `texture_create` after `Box::into_raw`; entries removed in
@@ -2526,6 +2543,11 @@ impl DeviceInner {
             return mtld3d_types::D3DERR_DEVICENOTRESET;
         }
         self.apply_upload_answers();
+        // A frame with no depth-only clear to take its world camera at, such as
+        // one whose HUD never starts, still presents the camera of the moment.
+        if mtld3d_core::temporal::scene_hook_enabled() {
+            self.track_scene_hook_camera();
+        }
         // Only the implicit swap chain's `Present` hands the back buffer to the
         // swap effect. Another chain's shows its own texture and leaves the
         // implicit back buffer as this frame drew it.
@@ -2538,6 +2560,11 @@ impl DeviceInner {
         }
         let (mut frame, seq) = self.stamp_and_swap(new_frame, false);
         frame.present_texture = texture;
+        // The world camera this frame kept for the scene hook rides the frame
+        // it presents; the next frame starts its own search from none.
+        if mtld3d_core::temporal::scene_hook_enabled() {
+            frame.scene_camera = self.scene_hook_camera.take().unwrap_or_default();
+        }
 
         // The block we measure belongs to the frame that will next be
         // observed by the encoder — the one we just swapped in. The
@@ -3408,6 +3435,7 @@ impl DeviceInner {
         // The new targets start a fresh scene: nothing of the old back buffer's
         // draws describes what the next frame's first HUD draw paints over.
         self.scene_color_tracker = SceneColorTracker::default();
+        self.scene_hook_camera = None;
     }
 
     /// What an extended device's `Reset` changes: its targets and the viewport's extent.
@@ -4096,6 +4124,7 @@ impl Direct3DDevice9 {
             ),
             temporal_output: None,
             scene_color_tracker: SceneColorTracker::default(),
+            scene_hook_camera: None,
             live_textures: Mutex::new(rustc_hash::FxHashMap::default()),
             departed_textures: DepartedTextures::default(),
             retired_while_failed: Vec::new(),

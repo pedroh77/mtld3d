@@ -33,6 +33,14 @@ pub struct FrameMetadata {
     pub backbuffer_contents: u32,
     /// The texture a presenting frame shows, 0 for `backbuffer_handle`.
     pub present_texture: u64,
+    /// Non-zero when `cam_frustum` and `cam_basis` describe the frame's world camera.
+    pub has_camera: u32,
+    /// Keeps `cam_frustum` 4-byte aligned; always zero.
+    pub reserved0: u32,
+    /// Left, right, top, bottom, near, far of the world camera's frustum.
+    pub cam_frustum: [f32; 6],
+    /// World camera direction (`0..3`), up (`3..6`), right (`6..9`).
+    pub cam_basis: [f32; 9],
 }
 
 const _: () = {
@@ -41,7 +49,7 @@ const _: () = {
     assert!(core::mem::offset_of!(ArrayRef, address) == 0);
     assert!(core::mem::offset_of!(ArrayRef, count) == 8);
     assert!(core::mem::offset_of!(ArrayRef, reserved) == 12);
-    assert!(size_of::<FrameMetadata>() == 128);
+    assert!(size_of::<FrameMetadata>() == 200);
     assert!(align_of::<FrameMetadata>() == 8);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_handle) == 0);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_srgb_handle) == 8);
@@ -60,4 +68,8 @@ const _: () = {
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_sample_count) == 112);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_contents) == 116);
     assert!(core::mem::offset_of!(FrameMetadata, present_texture) == 120);
+    assert!(core::mem::offset_of!(FrameMetadata, has_camera) == 128);
+    assert!(core::mem::offset_of!(FrameMetadata, reserved0) == 132);
+    assert!(core::mem::offset_of!(FrameMetadata, cam_frustum) == 136);
+    assert!(core::mem::offset_of!(FrameMetadata, cam_basis) == 160);
 };

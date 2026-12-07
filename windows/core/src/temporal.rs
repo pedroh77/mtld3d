@@ -100,6 +100,8 @@ static CAMERA_PROVIDER: AtomicUsize = AtomicUsize::new(0);
 static SCENE_CAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the device snapshots the scene colour before the HUD.
 static SCENE_COLOR_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether the device keeps the frame's world camera for the pre-HUD scene hook.
+static SCENE_HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn config_guard() -> MutexGuard<'static, Mtld3dTemporalConfig> {
     // A poisoned lock still holds plain-old-data, so keep using it.
@@ -210,6 +212,20 @@ pub fn set_scene_color_capture_enabled(enabled: bool) {
 #[must_use]
 pub fn scene_color_capture_enabled() -> bool {
     SCENE_COLOR_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Record whether the device keeps the frame's world camera for the scene hook.
+///
+/// On, the device saves the world camera on the frame's depth-only clear and
+/// hands it to the submit thread with the frame that presents.
+pub fn set_scene_hook_enabled(enabled: bool) {
+    SCENE_HOOK_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Whether the device keeps the frame's world camera for the scene hook.
+#[must_use]
+pub fn scene_hook_enabled() -> bool {
+    SCENE_HOOK_ENABLED.load(Ordering::Acquire)
 }
 
 /// The Halton sequence value of `index` in `base`, in `[0, 1)`.

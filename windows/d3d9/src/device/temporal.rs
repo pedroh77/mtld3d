@@ -30,7 +30,9 @@ use mtld3d_types::{
     D3DUSAGE_RENDERTARGET,
 };
 
-use super::{DeviceInner, LOG_TARGET, ResolveDepthSurfaceOp, SnapshotDirty};
+use super::{
+    DeviceInner, LOG_TARGET, ResolveDepthSurfaceOp, SceneColorTrackerFlags, SnapshotDirty,
+};
 use crate::{texture::Direct3DTexture9, unix_call::unix_call};
 
 /// Device-owned full-resolution output texture written by `TemporalUpscaleScene` and
@@ -103,19 +105,53 @@ impl DeviceInner {
         self.track_scene_color_capture();
     }
 
-    /// Queue the frame's pre-HUD scene-colour capture once the draw about to be
-    /// recorded is the overlay's first.
+    /// Queue the frame's pre-HUD scene-colour capture, and keep its world camera.
+    ///
+    /// The capture is queued once the draw about to be recorded is the
+    /// overlay's first, and the camera is kept for the scene hook.
     ///
     /// Applies before every draw the device records. The pass a queued capture
     /// lands on copies its colour attachment before its first command, so the
-    /// copy holds the scene and not the overlay. With capture off this costs one
-    /// atomic load per draw.
+    /// copy holds the scene and not the overlay. With both switches off this
+    /// costs the colour capture's atomic load and the hook's, and nothing else.
     pub fn track_scene_color_capture(&mut self) {
-        if !mtld3d_core::temporal::scene_color_capture_enabled()
-            || self.scene_color_tracker.captured_this_frame
+        let hook = mtld3d_core::temporal::scene_hook_enabled();
+        if !mtld3d_core::temporal::scene_color_capture_enabled() {
+            if hook {
+                self.track_scene_hook_camera();
+            }
+            return;
+        }
+        if self
+            .scene_color_tracker
+            .flags
+            .contains(SceneColorTrackerFlags::CAPTURED_THIS_FRAME)
         {
             return;
         }
+        if self.track_overlay_start() && hook {
+            self.track_scene_hook_camera();
+        }
+    }
+
+    /// Keep the frame's world camera for the scene hook, at most once per frame.
+    ///
+    /// The earliest sighting in the frame wins: the depth-only clear that opens
+    /// the first-person pass, or the frame's capture point, or its `Present` for
+    /// a frame that never starts an overlay. `query_scene_camera` runs on the
+    /// API thread, so the submit thread never reads guest memory, and a frame
+    /// that already saved one pays a single test.
+    pub fn track_scene_hook_camera(&mut self) {
+        if self.scene_hook_camera.is_some() {
+            return;
+        }
+        self.scene_hook_camera = saved_scene_camera();
+    }
+
+    /// Push this frame's capture op when the draw about to be recorded is the overlay's first.
+    ///
+    /// `true` when it was.
+    fn track_overlay_start(&mut self) -> bool {
         let rt0_is_bb = self
             .last_color_rt_binding
             .as_ref()
@@ -123,32 +159,47 @@ impl DeviceInner {
         let z_enabled = !self.bound_rt.depth_stencil().is_null()
             && self.render_state(D3DRS_ZENABLE as usize) != 0;
         if z_enabled {
-            self.scene_color_tracker.had_depth_draw = true;
+            self.scene_color_tracker
+                .flags
+                .insert(SceneColorTrackerFlags::HAD_DEPTH_DRAW);
             if rt0_is_bb {
-                self.scene_color_tracker.backbuffer_has_direct_3d = true;
+                self.scene_color_tracker
+                    .flags
+                    .insert(SceneColorTrackerFlags::BACKBUFFER_HAS_DIRECT_3D);
             }
         }
-        if !rt0_is_bb || !self.scene_color_tracker.had_depth_draw {
-            return;
+        if !rt0_is_bb
+            || !self
+                .scene_color_tracker
+                .flags
+                .contains(SceneColorTrackerFlags::HAD_DEPTH_DRAW)
+        {
+            return false;
         }
         if self.samples_scene_sized_rt() {
-            self.scene_color_tracker.backbuffer_has_scene_from_rt = true;
-            return;
+            self.scene_color_tracker
+                .flags
+                .insert(SceneColorTrackerFlags::BACKBUFFER_HAS_SCENE_FROM_RT);
+            return false;
         }
-        let tracker = &self.scene_color_tracker;
-        let overlay_starts = (tracker.backbuffer_has_scene_from_rt
-            || (tracker.backbuffer_has_direct_3d && !z_enabled))
-            && !self.backbuffer_handle.is_null();
+        let tracker = self.scene_color_tracker.flags;
+        let overlay_starts = (tracker
+            .contains(SceneColorTrackerFlags::BACKBUFFER_HAS_SCENE_FROM_RT)
+            || (tracker.contains(SceneColorTrackerFlags::BACKBUFFER_HAS_DIRECT_3D) && !z_enabled))
+            && !self.backbuffer_handle().is_null();
         if !overlay_starts {
-            return;
+            return false;
         }
         self.push_control(CaptureSceneColorOp);
-        self.scene_color_tracker.captured_this_frame = true;
+        self.scene_color_tracker
+            .flags
+            .insert(SceneColorTrackerFlags::CAPTURED_THIS_FRAME);
         mtld3d_shared::log_once_info!(target: LOG_TARGET,
             "scene_color: captured backbuffer {}x{} before first HUD draw",
             self.backbuffer_width,
             self.backbuffer_height
         );
+        true
     }
 
     /// Whether any bound stage samples a render target at least half the back buffer's size.
@@ -208,7 +259,11 @@ impl DeviceInner {
             return None;
         }
         let inner = tex.inner();
-        if inner.render_scale().is_identity() || tex.is_cube() || tex.is_volume() || tex.is_depth_format() {
+        if inner.render_scale().is_identity()
+            || tex.is_cube()
+            || tex.is_volume()
+            || tex.is_depth_format()
+        {
             return None;
         }
         let src_id = tex.texture_id();
@@ -232,10 +287,7 @@ impl DeviceInner {
             self.temporal.world_depth_taken_this_frame() && self.temporal.world_depth().is_some();
         let (world_depth_raw, world_depth_is_tex_id, fp_depth_raw, fp_depth_is_tex_id) =
             if is_fp_frame {
-                let wd = self
-                    .temporal
-                    .world_depth()
-                    .map_or(0, |t| t.handle().raw());
+                let wd = self.temporal.world_depth().map_or(0, |t| t.handle().raw());
                 let (fp, fp_is_tex) = self.temporal.scene_depth_raw().unwrap_or((0, false));
                 (wd, false, fp, fp_is_tex)
             } else {
@@ -413,11 +465,23 @@ impl DeviceInner {
         reactive_clears_stencil(inputs)
     }
 
-    /// Copy the scaled scene's depth into the world-depth texture, before a first-person depth clear.
+    /// Copy the scaled scene's depth into the world-depth texture, and keep the world camera.
     ///
-    /// Recorded ahead of the clear's op, so the copy reads what the scene drew. It runs at most once
-    /// per frame and takes the scene camera at the same moment.
+    /// The copy runs before a first-person depth clear, and the camera it keeps
+    /// is the one the pre-HUD scene hook describes the frame with.
+    ///
+    /// Recorded ahead of the clear's op, so the copy reads what the scene drew.
+    /// It runs at most once per frame and takes the scene camera at the same
+    /// moment.
     pub fn snapshot_world_depth_for_clear(&mut self, flags: u32) {
+        // The depth-only clear opens the first-person pass, so the world camera
+        // taken here is the one the scene hook describes the frame with.
+        if flags & D3DCLEAR_ZBUFFER != 0
+            && flags & D3DCLEAR_TARGET == 0
+            && mtld3d_core::temporal::scene_hook_enabled()
+        {
+            self.track_scene_hook_camera();
+        }
         if !self.temporal.taa_active() || flags & D3DCLEAR_ZBUFFER == 0 {
             return;
         }
@@ -427,8 +491,7 @@ impl DeviceInner {
         let clears_target = flags & D3DCLEAR_TARGET != 0;
         let wants = match scaled.identity {
             DepthIdentity::Handle(handle) => {
-                self.temporal
-                    .wants_world_depth(true, clears_target, handle)
+                self.temporal.wants_world_depth(true, clears_target, handle)
             }
             DepthIdentity::Texture(tex_id) => {
                 self.temporal
@@ -578,4 +641,29 @@ impl DeviceInner {
         // SAFETY: the bound-slot refcount keeps a bound declaration live.
         unsafe { &*decl }.inner().has_bones()
     }
+}
+
+/// The world camera to keep for one frame, in the shape the scene hook reports it.
+///
+/// `None` when no provider is registered or it reports no frame. The frustum and
+/// basis are the provider's camera fields: `cam` holds direction, up and right
+/// ahead of left, right, top, bottom, near and far, and `has_camera` carries the
+/// provider's `has_cam` so a frame without a camera entity says so.
+fn saved_scene_camera() -> Option<mtld3d_core::encoder_data::SceneCameraPayload> {
+    let cam = query_scene_camera()?;
+    Some(mtld3d_core::encoder_data::SceneCameraPayload {
+        has_camera: cam.has_cam,
+        cam_frustum: [
+            cam.cam[9],
+            cam.cam[10],
+            cam.cam[11],
+            cam.cam[12],
+            cam.cam[13],
+            cam.cam[14],
+        ],
+        cam_basis: [
+            cam.cam[0], cam.cam[1], cam.cam[2], cam.cam[3], cam.cam[4], cam.cam[5], cam.cam[6],
+            cam.cam[7], cam.cam[8],
+        ],
+    })
 }

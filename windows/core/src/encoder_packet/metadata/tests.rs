@@ -48,8 +48,8 @@ fn header_borrows_the_original_arena_payload() {
     }
 }
 
-/// Seal `frame` and read back the texture its present shows.
-fn sealed_present_texture(mut frame: FrameData) -> u64 {
+/// Seal `frame` into `metadata` and read it back through `read`.
+fn read_sealed<T>(mut frame: FrameData, read: impl FnOnce(&FrameView<'_>) -> T) -> T {
     let recorder = FrameRecorder::new();
     let mut metadata = MetadataStorage::new();
     metadata.seal(&mut frame, &recorder).unwrap();
@@ -57,7 +57,12 @@ fn sealed_present_texture(mut frame: FrameData) -> u64 {
     let bytes = unsafe { metadata.as_bytes() };
     // SAFETY: the retained frame contains the initialized canonical header.
     let view = unsafe { FrameView::from_bytes(bytes) }.unwrap();
-    view.present_texture().raw()
+    read(&view)
+}
+
+/// Seal `frame` and read back the texture its present shows.
+fn sealed_present_texture(frame: FrameData) -> u64 {
+    read_sealed(frame, |view| view.present_texture().raw())
 }
 
 #[test]
@@ -72,6 +77,24 @@ fn a_frame_presents_its_back_buffer_unless_it_names_another_texture() {
     // SAFETY: opaque test values; no Metal object is dereferenced.
     frame.present_texture = unsafe { MetalHandle::new(0x2000) };
     assert_eq!(sealed_present_texture(frame), 0x2000, "the named texture");
+}
+
+#[test]
+fn a_frame_without_a_camera_seals_the_zeroed_payload() {
+    let camera = read_sealed(frame(), |view| view.scene_camera());
+    assert_eq!(camera, crate::encoder_data::SceneCameraPayload::NONE);
+}
+
+#[test]
+fn a_frames_world_camera_rides_its_header_for_the_scene_hook() {
+    let kept = crate::encoder_data::SceneCameraPayload {
+        has_camera: 1,
+        cam_frustum: [-1.0, 1.0, 0.75, -0.75, 0.1, 500.0],
+        cam_basis: [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let mut frame = frame();
+    frame.scene_camera = kept;
+    assert_eq!(read_sealed(frame, |view| view.scene_camera()), kept);
 }
 
 #[test]

@@ -81,7 +81,9 @@ unix/unix/src/metal/macdrv/cursor_overlay.rs WatchInstalled Clone,Copy
 unix/unix/src/metal/null_texture.rs NullTextures Clone,Copy
 unix/unix/src/metal/present.rs GammaStage Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/present.rs PresentPipelines Clone,Copy
+unix/unix/src/metal/presenter.rs PresentTemporalInfo Clone,Copy,Debug,Default
 unix/unix/src/metal/presenter.rs PresenterFlags Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter.rs SceneHookInfo Clone,Copy,Debug,Default
 unix/unix/src/metal/submission.rs RetirementCounter Clone,Copy
 unix/unix/src/metal/upscale.rs ScalerKey Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/upscale.rs ScratchKey Clone,Copy,PartialEq,Eq,Hash
@@ -153,6 +155,7 @@ windows/core/src/dxso/reads.rs ProgramReads Clone,Copy,Default
 windows/core/src/encoder_data.rs DepthBinding Clone
 windows/core/src/encoder_data.rs FrameDataFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/encoder_data.rs RtBinding Clone
+windows/core/src/encoder_data.rs SceneCameraPayload Clone,Copy,Debug,Default,PartialEq
 windows/core/src/encoder_data.rs StretchSurfaceFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/encoder_data.rs TextureInfo Clone
 windows/core/src/encoder_data.rs VbibWarmupEntry Clone,Copy
@@ -233,6 +236,7 @@ windows/d3d9/src/device.rs DepthTextureCreateInfo Clone,Copy
 windows/d3d9/src/device.rs DeviceFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/device.rs LeaveKind Clone,Copy,PartialEq,Eq
 windows/d3d9/src/device.rs ResetCall Clone,Copy
+windows/d3d9/src/device.rs SceneColorTrackerFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/device.rs SnapshotDirty Clone,Copy,Debug,PartialEq,Eq
 windows/d3d9/src/device.rs TextureCreateArgs Clone,Copy
 windows/d3d9/src/device/cursor.rs CursorFlags Clone,Copy,Debug,Default,PartialEq,Eq

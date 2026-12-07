@@ -1763,8 +1763,7 @@ pub struct PassState {
     /// still run.
     pending_leading_blits: Vec<BlitCommand>,
 
-    /// A scene-colour capture queued for the next pass that has a colour
-    /// attachment.
+    /// A scene-colour capture queued for the next pass that has a colour attachment.
     ///
     /// Drained into the next pass's `capture_scene_color` at `ensure_pass_open`,
     /// like `pending_leading_blits`. Retained across a depth-only half pass so

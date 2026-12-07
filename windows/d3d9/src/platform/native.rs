@@ -136,6 +136,17 @@ pub extern "system" fn set_present_hook(
     mtld3d_unix::set_present_hook(cb, userdata);
 }
 
+/// `mtld3d_set_scene_hook`: register or clear an optional host C pre-HUD scene hook.
+///
+/// Both halves follow the hook: the core side decides whether the device keeps
+/// the frame's world camera for it, and the unix side calls it from the submit
+/// thread before the HUD's first pass is encoded.
+#[unsafe(export_name = "mtld3d_set_scene_hook")]
+pub extern "system" fn set_scene_hook(cb: Option<mtld3d_unix::SceneHookFn>, userdata: *mut c_void) {
+    mtld3d_core::temporal::set_scene_hook_enabled(cb.is_some());
+    mtld3d_unix::set_scene_hook(cb, userdata);
+}
+
 /// `mtld3d_set_depth_capture_enabled`: turn the hook's scene depth capture on or off.
 ///
 /// On (non-zero) costs the submit path the capture it describes; off is the

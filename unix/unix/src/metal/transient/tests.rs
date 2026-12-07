@@ -122,6 +122,7 @@ fn an_unstamped_use_never_retires() {
         // SAFETY: the counters outlive every stamp use in this test.
         upload_retirement: unsafe { RetirementCounter::from_address(address(&upload)) },
         failed_submission: RetirementCounter::NONE,
+        scene_camera: mtld3d_core::encoder_data::SceneCameraPayload::default(),
     };
     let unstamped = SubmitStamp::new(&params);
     assert!(!unstamped.persistent());
