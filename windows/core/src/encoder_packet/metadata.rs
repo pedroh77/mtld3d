@@ -116,6 +116,10 @@ impl MetadataStorage {
             backbuffer_sample_count: u32::from(frame.backbuffer_sample_count),
             backbuffer_contents: frame.backbuffer_contents as u32,
             present_texture: frame.present_texture.raw(),
+            has_camera: frame.scene_camera.has_camera,
+            reserved0: 0,
+            cam_frustum: frame.scene_camera.cam_frustum,
+            cam_basis: frame.scene_camera.cam_basis,
         };
         let target = frame.scratch.alloc_uninit::<FrameMetadata>();
         // SAFETY: every scalar and explicit reserved field is initialized, and the arena retains it.
@@ -373,6 +377,19 @@ impl<'a> FrameView<'a> {
     ) -> mtld3d_shared::MetalHandle<mtld3d_shared::mtl_handle::MTLTextureKind> {
         // SAFETY: the matched producer supplies the live handle with its declared object kind.
         unsafe { mtld3d_shared::MetalHandle::new(self.header.depth_texture) }
+    }
+
+    /// The frame's world camera as the publisher sealed it.
+    ///
+    /// `has_camera` is zero, and the arrays zeroed, for a frame that carried no
+    /// camera; the pre-HUD scene hook reports the same zeros to its host.
+    #[must_use]
+    pub const fn scene_camera(&self) -> crate::encoder_data::SceneCameraPayload {
+        crate::encoder_data::SceneCameraPayload {
+            has_camera: self.header.has_camera,
+            cam_frustum: self.header.cam_frustum,
+            cam_basis: self.header.cam_basis,
+        }
     }
 
     /// Read the corresponding validated frame value.

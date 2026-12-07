@@ -75,6 +75,9 @@ pub struct SubmitDescription {
     pub draw_retirement: RetirementCounter,
     pub upload_retirement: RetirementCounter,
     pub failed_submission: RetirementCounter,
+    /// The frame's world camera, copied off the frame so the submit thread reads
+    /// it without touching guest memory. Zeroed when the frame carried none.
+    pub scene_camera: mtld3d_core::encoder_data::SceneCameraPayload,
 }
 
 /// One temporal upscale the frame runs between two of its render passes.

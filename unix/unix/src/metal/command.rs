@@ -694,18 +694,28 @@ fn encode_frame(
         0
     };
     ctx.stamp = stamp;
+    // Off, the pre-HUD scene hook costs the submit path these loads and nothing
+    // more. The hook itself is called once per submission, below.
+    let scene_hook = super::presenter::load_scene_hook();
+    let scene_hook_wanted = scene_hook.is_some();
     // Off, the pre-HUD scene colour capture costs this one atomic load and nothing more.
     let mut scene_color_capture =
         super::presenter::scene_color_capture_enabled().then(|| record.scene_color_capture());
     // Off, the scene depth capture costs this one atomic load and nothing more.
+    // The scene hook reads the same capture, so it keeps it on too; only the
+    // present packet's own depth stays behind `depth_capture_enabled`.
+    let depth_capture_enabled = super::presenter::depth_capture_enabled();
+    let mut scene_hook_ran = false;
     let mut depth_capture =
-        super::presenter::depth_capture_enabled().then(|| record.depth_capture());
+        (depth_capture_enabled || scene_hook_wanted).then(|| record.depth_capture());
     if let Some(capture) = depth_capture.as_deref_mut() {
         // Raw depth handles are never carried across submissions; snapshots
         // already blitted into the current slot survive mid-frame flushes until
         // the presenting submission settles them.
         capture.active_depth_handle = 0;
         capture.active_draws = 0;
+        // The extent the capture judges a scene depth against: the present
+        // texture's, which a mid-frame flush does not have.
         if let Some(present) = params.present_texture.into_retained() {
             capture.last_present_size = (
                 u32::try_from(present.width()).expect("a texture width fits u32"),
@@ -735,9 +745,47 @@ fn encode_frame(
             ) {
                 return false;
             }
+            // The pre-HUD scene hook runs after any upscale targeting this pass
+            // and before the flagged pass's own capture so Apple's frame
+            // generation sees the colour the hook left.
+            if let Some(hook) = scene_hook
+                && !scene_hook_ran
+                && pass.capture_scene_color()
+            {
+                let target = SceneHookTarget::new(
+                    hook,
+                    &queue,
+                    &cmd_buf,
+                    pass.color_texture,
+                );
+                scene_hook_ran =
+                    invoke_scene_hook(&target, depth_capture.as_deref_mut(), params, false);
+            }
             if let Some(capture) = scene_color_capture.as_deref_mut()
                 && pass.capture_scene_color()
             {
+                // If the pre-HUD scene hook wrote directly into an MSAA backbuffer that also has a
+                // 1x resolve target, resolve it before snapshotting so Apple Frame Gen sees the
+                // post-SceneFX colour instead of the stale pre-hook resolve.
+                if scene_hook_ran
+                    && !pass.color_resolve_texture.is_null()
+                    && let (Some(msaa_tex), Some(res_tex)) = (
+                        pass.color_texture.into_retained(),
+                        pass.color_resolve_texture.into_retained(),
+                    )
+                    && msaa_tex.sampleCount() > 1
+                {
+                    let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+                    // SAFETY: attachment 0 is always present on a freshly created descriptor.
+                    let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+                    att.setTexture(Some(&msaa_tex));
+                    att.setResolveTexture(Some(&res_tex));
+                    att.setLoadAction(MTLLoadAction::Load);
+                    att.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                    if let Some(enc) = cmd_buf.renderCommandEncoderWithDescriptor(&rpd) {
+                        enc.endEncoding();
+                    }
+                }
                 snapshot_scene_color(ctx.device, &cmd_buf, pass, capture);
             }
             let scene_depth = depth_capture.as_deref_mut().is_some_and(|capture| {
@@ -768,6 +816,21 @@ fn encode_frame(
         frame.temporal_upscales.len(),
         "every recorded temporal upscale names a pass of the submitted frame"
     );
+    // A 3D frame whose HUD never starts a pass of its own, a hidden HUD or a
+    // cutscene, carries no capture-flagged pass: the hook takes the frame's
+    // present texture instead. It runs before the depth settles so the capture
+    // it reads is still this frame's.
+    if let Some((hook_fn, userdata)) = scene_hook
+        && !scene_hook_ran
+    {
+        let target = SceneHookTarget::new(
+            (hook_fn, userdata),
+            &queue,
+            &cmd_buf,
+            params.present_texture,
+        );
+        invoke_scene_hook(&target, depth_capture.as_deref_mut(), params, true);
+    }
     outcome.timings.passes_ns = outcome.timings.passes_ns.saturating_add(draw_passes_ns);
     ctx.ring.end_submission(&ctx.stamp);
     ctx.planes.end_submission(&ctx.stamp);
@@ -807,10 +870,18 @@ fn encode_frame(
     // The scene depth settles with the frame's present: the copy it still
     // owes, the snapshot the packet carries, then the next slot. Mid-frame
     // flushes (no packet) snapshot any active scene depth into the current
-    // slot while its handle is live, then drop the raw handle.
+    // slot while its handle is live, then drop the raw handle. A capture that
+    // exists only for the scene hook still settles its slots here, so the next
+    // frame's copy has one, but hands the packet no depth: the present hook
+    // gets its depth only while `depth_capture_enabled` is on.
     if let Some(capture) = depth_capture.as_deref_mut() {
         if let Some(packet) = packet.as_mut() {
-            settle_depth_capture(ctx.device, &cmd_buf, capture, packet);
+            settle_depth_capture(
+                ctx.device,
+                &cmd_buf,
+                capture,
+                depth_capture_enabled.then_some(packet),
+            );
         } else {
             if capture.active_draws > 0
                 && capture.active_draws >= capture.best_score
@@ -2853,27 +2924,187 @@ fn snapshot_active_depth(
 
 /// Settle the scene depth capture of a frame that presents.
 ///
-/// Takes the copy the frame still owes, hands the packet the snapshot in the
-/// current slot, then moves the capture on to the next slot for the frame after.
+/// Takes the copy the frame still owes, hands `packet` the snapshot in the
+/// current slot when the caller wants it there, then moves the capture on to
+/// the next slot for the frame after. `packet` is `None` when the capture ran
+/// only for the scene hook, which reads the slots directly and must not force
+/// an extra depth blit into the present packet.
 fn settle_depth_capture(
     device: &ProtocolObject<dyn MTLDevice>,
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     capture: &mut DepthCapture,
-    packet: &mut PresentPacket,
+    packet: Option<&mut PresentPacket>,
 ) {
-    if capture.active_draws > 0
-        && capture.active_draws >= capture.best_score
-        && capture.active_depth_handle != 0
-    {
-        snapshot_active_depth(device, cmd_buf, capture);
-    }
-    if capture.has_snapshot
-        && let Some(snapshot) = capture.slots[capture.slot_index].into_retained()
-    {
-        packet.set_depth(snapshot);
+    if let Some(packet) = packet {
+        if capture.active_draws > 0
+            && capture.active_draws >= capture.best_score
+            && capture.active_depth_handle != 0
+        {
+            snapshot_active_depth(device, cmd_buf, capture);
+        }
+        if capture.has_snapshot
+            && let Some(snapshot) = capture.slots[capture.slot_index].into_retained()
+        {
+            packet.set_depth(snapshot);
+        }
     }
     capture.slot_index = (capture.slot_index + 1) % DEPTH_SNAPSHOT_SLOTS;
     capture.reset_frame();
+}
+
+/// The scene hook's depth pair for the frame, as retained textures.
+///
+/// The world depth is the snapshot the frame's best depth run took, or the run
+/// still in flight; the first-person depth is the pass on top of it, which is a
+/// separate texture only when the world snapshot holds something else. `None`
+/// for both when the frame drew no 3D depth, in which case the hook is not
+/// called.
+type SceneHookDepths = (
+    Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+);
+
+/// The frame-side inputs of one scene-hook call.
+///
+/// Bundled so the call keeps a short argument list, and so the call site states
+/// the colour attachment and its extent together. `color_size` is the extent of
+/// `color_handle`, taken while the caller held the retain.
+struct SceneHookTarget<'a> {
+    hook: (super::presenter::SceneHookFn, *mut c_void),
+    queue: &'a ProtocolObject<dyn MTLCommandQueue>,
+    cmd_buf: *mut c_void,
+    color_handle: MetalHandle<MTLTextureKind>,
+    color_size: (u32, u32),
+}
+
+impl SceneHookTarget<'_> {
+    /// The inputs of one call, `color_size` read from `color_handle` here.
+    fn new<'a>(
+        hook: (super::presenter::SceneHookFn, *mut c_void),
+        queue: &'a ProtocolObject<dyn MTLCommandQueue>,
+        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+        color_handle: MetalHandle<MTLTextureKind>,
+    ) -> SceneHookTarget<'a> {
+        let color_size = color_handle.into_retained().map_or((0, 0), |color| {
+            (
+                u32::try_from(color.width()).expect("a texture width fits u32"),
+                u32::try_from(color.height()).expect("a texture height fits u32"),
+            )
+        });
+        SceneHookTarget {
+            hook,
+            queue,
+            // The object's own address: a raw object pointer is one word.
+            cmd_buf: core::ptr::from_ref(cmd_buf).cast_mut().cast(),
+            color_handle,
+            color_size,
+        }
+    }
+}
+
+/// Minimum depth-tested draws required to treat a submission as a real 3D world scene rather than
+/// a loading-screen spinning model (Skyrim loading screens issue ~10-40 draws) or 3D UI preview.
+const MIN_SCENE_DEPTH_DRAWS: u64 = 64;
+/// Stricter floor for the end-of-frame fallback (when no HUD boundary was detected), preventing
+/// Scaleform loading-screen text drawn onto the backbuffer from being post-processed.
+const MIN_FALLBACK_DEPTH_DRAWS: u64 = 128;
+
+fn scene_hook_depths(capture: &DepthCapture) -> (SceneHookDepths, u64) {
+    if capture.has_snapshot {
+        let world_depth = capture.slots[capture.slot_index].into_retained();
+        if capture.active_draws == 0 || capture.active_depth_handle == 0 {
+            return ((world_depth, None), capture.best_score);
+        }
+        let active = retained_depth(capture.active_depth_handle);
+        if capture.active_draws < capture.best_score {
+            // The snapshot holds the better run, and the run in flight is the
+            // first-person pass the frame drew on top of it.
+            ((world_depth, active), capture.best_score)
+        } else {
+            // The run in flight is the better one, so it is the world depth and
+            // the earlier run's snapshot is no separate first-person depth.
+            ((active, None), capture.active_draws)
+        }
+    } else if capture.active_draws > 0 && capture.active_depth_handle != 0 {
+        ((retained_depth(capture.active_depth_handle), None), capture.active_draws)
+    } else {
+        ((None, None), 0)
+    }
+}
+
+/// One retain on the depth texture a depth-capture handle names.
+fn retained_depth(handle: u64) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    // SAFETY: the handle was set by a depth pass of this submission, and the
+    // command buffer holds that texture until it completes.
+    unsafe { MetalHandle::<MTLTextureKind>::new(handle) }.into_retained()
+}
+
+/// Call the host's pre-HUD scene hook on this frame, `true` when it ran.
+///
+/// Passes the live pre-HUD colour attachment (1x or MSAA 2x/4x/8x — the hook resolves/writes with a
+/// matching rasterSampleCount so HUD draws that follow land cleanly on top without ever being
+/// blurred or graded). The camera comes from the submission, never from guest memory, so this is
+/// safe on the submit thread. Returns `false`, calling nothing, when the frame has no scene colour
+/// or no qualifying 3D depth run to describe.
+fn invoke_scene_hook(
+    target: &SceneHookTarget<'_>,
+    depth_capture: Option<&mut DepthCapture>,
+    params: &SubmitDescription,
+    is_fallback: bool,
+) -> bool {
+    let (color_size, (hook_fn, userdata)) = (target.color_size, target.hook);
+    if color_size.0 == 0 || color_size.1 == 0 {
+        return false;
+    }
+    let Some(color_tex) = target.color_handle.into_retained() else {
+        return false;
+    };
+    let Some(capture) = depth_capture else {
+        return false;
+    };
+    let ((Some(world_depth), fp_depth), world_draws) = scene_hook_depths(capture) else {
+        return false;
+    };
+    let min_draws = if is_fallback {
+        MIN_FALLBACK_DEPTH_DRAWS
+    } else {
+        MIN_SCENE_DEPTH_DRAWS
+    };
+    if world_draws < min_draws {
+        return false;
+    }
+    if is_fallback && params.scene_camera.has_camera == 0 {
+        return false;
+    }
+    let camera = params.scene_camera;
+    let info = super::presenter::SceneHookInfo {
+        width: color_size.0,
+        height: color_size.1,
+        has_camera: camera.has_camera,
+        cam_frustum: camera.cam_frustum,
+        cam_basis: camera.cam_basis,
+    };
+    let device = target.queue.device();
+    mtld3d_shared::crumb!("submit:scenehook", params.submit_seq);
+    // SAFETY: the device, command buffer and textures are live for the call: the
+    // queue is retained by the submission, the command buffer by this frame, and
+    // the textures by the locals above. `info` is a live local for the call's
+    // length, and the hook's contract is to borrow, never release, what it is
+    // handed.
+    unsafe {
+        hook_fn(
+            Retained::as_ptr(&device).cast_mut().cast(),
+            target.cmd_buf,
+            Retained::as_ptr(&color_tex).cast_mut().cast(),
+            Retained::as_ptr(&world_depth).cast_mut().cast(),
+            fp_depth.as_ref().map_or(core::ptr::null_mut(), |fp| {
+                Retained::as_ptr(fp).cast_mut().cast()
+            }),
+            &raw const info,
+            userdata,
+        );
+    }
+    true
 }
 
 /// Copy `src_depth` into the current slot, allocating the slot when it does not fit.

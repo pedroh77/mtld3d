@@ -10316,6 +10316,9 @@ fn finalize_submit(
         upload_retirement: unsafe { RetirementCounter::from_address(enc.upload_coherent_seq_ptr) },
         // SAFETY: failure publication completes before the device frees its sink.
         failed_submission: unsafe { RetirementCounter::from_address(enc.failed_seq_ptr) },
+        // Copied off the header the API thread sealed: the submit thread reads
+        // only this, never the guest-side `FrameData` the camera came from.
+        scene_camera: frame.scene_camera(),
     };
 
     // Retention bookkeeping is keyed by `submit_seq` and only needs the

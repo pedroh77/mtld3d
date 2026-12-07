@@ -935,6 +935,7 @@ fn test_submit_params(
         upload_retirement: unsafe { RetirementCounter::from_address(atomic_address(upload)) },
         // SAFETY: each test drains its callbacks before these counters leave scope.
         failed_submission: unsafe { RetirementCounter::from_address(atomic_address(failed)) },
+        scene_camera: mtld3d_core::encoder_data::SceneCameraPayload::default(),
     }
 }
 

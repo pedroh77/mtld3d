@@ -1025,6 +1025,37 @@ pub struct FrameData {
     /// ever write the same arena.
     pub scratch: ScratchArena,
     pub replay_completion: Option<crate::encoder_packet::ReplayCompletion>,
+    /// The frame's world camera, kept for the pre-HUD scene hook.
+    ///
+    /// Saved by the API thread at the frame's depth-only clear (or the capture
+    /// point) and copied into the submission so the submit thread reads it with
+    /// no access to guest memory. Zeroed when the frame carried no camera, and
+    /// when [`mtld3d_core::temporal::scene_hook_enabled`] is off nothing ever
+    /// writes it.
+    pub scene_camera: SceneCameraPayload,
+}
+
+/// The world camera of one frame, in the shape `SceneHookInfo` carries.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SceneCameraPayload {
+    /// Non-zero when the camera fields below are valid.
+    pub has_camera: u32,
+    /// Left, right, top, bottom, near, far.
+    pub cam_frustum: [f32; 6],
+    /// Camera direction (`0..3`), up (`3..6`), right (`6..9`).
+    pub cam_basis: [f32; 9],
+}
+
+impl SceneCameraPayload {
+    /// No camera: the zeroed payload a frame without one carries.
+    ///
+    /// A `const` spelling of [`Default`], so `FrameData::new` stays a `const fn`.
+    pub const NONE: Self = Self {
+        has_camera: 0,
+        cam_frustum: [0.0; 6],
+        cam_basis: [0.0; 9],
+    };
 }
 
 /// The four GPU-fencing values `DeviceInner::stamp_and_swap` puts on a frame.
@@ -1133,6 +1164,7 @@ impl FrameData {
             failed_submit_seq_ptr: 0,
             retained_bytes_ptr: 0,
             scratch: ScratchArena::new(),
+            scene_camera: SceneCameraPayload::NONE,
         }
     }
 

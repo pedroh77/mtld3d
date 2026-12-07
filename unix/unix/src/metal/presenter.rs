@@ -108,6 +108,73 @@ fn load_present_hook() -> Option<(PresentHookFn, *mut core::ffi::c_void)> {
     Some((func, userdata))
 }
 
+/// What the pre-HUD scene hook learns about the frame it is called for.
+///
+/// The camera fields describe the world camera of that frame: `has_camera` is
+/// zero when the frame carried no scene camera, and both arrays are zero then.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneHookInfo {
+    /// Width of the scene colour texture, in pixels.
+    pub width: u32,
+    /// Height of the scene colour texture, in pixels.
+    pub height: u32,
+    /// Non-zero when the camera fields are valid.
+    pub has_camera: u32,
+    /// Left, right, top, bottom, near, far.
+    pub cam_frustum: [f32; 6],
+    /// Camera direction (`0..3`), up (`3..6`), right (`6..9`).
+    pub cam_basis: [f32; 9],
+}
+
+/// Optional host C pre-HUD scene hook.
+///
+/// Called on the submit thread with the frame's command buffer open and before
+/// the HUD's first pass is encoded: whatever the hook draws into
+/// `scene_color_tex` there lands under the HUD, and Apple's frame generation
+/// still captures the pre-SceneFX colour because the receiver snapshot runs
+/// after it. The textures are borrowed for the call — the hook must not
+/// release them — and `fp_depth_tex` is null when the frame carries no
+/// separate first-person depth.
+pub type SceneHookFn = unsafe extern "C" fn(
+    device: *mut core::ffi::c_void,
+    cmd_buf: *mut core::ffi::c_void,
+    scene_color_tex: *mut core::ffi::c_void,
+    scene_depth_tex: *mut core::ffi::c_void,
+    fp_depth_tex: *mut core::ffi::c_void,
+    info: *const SceneHookInfo,
+    userdata: *mut core::ffi::c_void,
+);
+
+static SCENE_HOOK_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+static SCENE_HOOK_USERDATA: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Register or clear the optional host C pre-HUD scene hook.
+pub fn set_scene_hook(cb: Option<SceneHookFn>, userdata: *mut core::ffi::c_void) {
+    SCENE_HOOK_USERDATA.store(userdata, Ordering::Release);
+    let ptr = cb.map_or(core::ptr::null_mut(), |f| f as *mut core::ffi::c_void);
+    SCENE_HOOK_FN.store(ptr, Ordering::Release);
+}
+
+/// The registered scene hook, `None` when the host registered none.
+#[must_use]
+pub fn load_scene_hook() -> Option<(SceneHookFn, *mut core::ffi::c_void)> {
+    let ptr = SCENE_HOOK_FN.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let userdata = SCENE_HOOK_USERDATA.load(Ordering::Acquire);
+    // SAFETY: `set_scene_hook` only stores a valid `SceneHookFn` pointer.
+    let func: SceneHookFn = unsafe { core::mem::transmute(ptr) };
+    Some((func, userdata))
+}
+
+/// Whether a scene hook is registered, as one atomic load.
+#[must_use]
+pub fn scene_hook_registered() -> bool {
+    !SCENE_HOOK_FN.load(Ordering::Acquire).is_null()
+}
+
 /// Whether the submit path captures the scene depth for the present hook.
 ///
 /// Off by default: while it is off the submit path reads this flag once per

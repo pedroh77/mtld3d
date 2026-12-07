@@ -751,6 +751,7 @@ fn a_failed_submission_ends_the_frame_latency_wait() {
         draw_retirement: unsafe { RetirementCounter::from_address(Arc::as_ptr(&draw) as u64) },
         upload_retirement: RetirementCounter::NONE,
         failed_submission: RetirementCounter::NONE,
+        scene_camera: mtld3d_core::encoder_data::SceneCameraPayload::default(),
     };
     let (_payload, outcome) = super::execute_submit(
         Some(&record),

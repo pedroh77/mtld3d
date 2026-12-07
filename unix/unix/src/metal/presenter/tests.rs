@@ -665,3 +665,33 @@ fn an_occluded_drop_keeps_the_presents_behind_it_owed() {
     assert_eq!(floor.load(Ordering::Acquire), 5);
     drop(committed);
 }
+
+/// A registered scene hook round-trips, and clearing it leaves nothing registered.
+///
+/// The hook and the present hook share the process's atomics, so a test sets
+/// one, reads it back, and clears it before it returns.
+#[test]
+fn a_scene_hook_round_trips_and_clears() {
+    let hook = scene_hook_probe;
+    let userdata = 0x1234_usize as *mut core::ffi::c_void;
+    set_scene_hook(Some(hook), userdata);
+    assert!(scene_hook_registered(), "the hook stays registered");
+    let loaded = load_scene_hook().expect("the hook loads back");
+    assert_eq!(loaded.0 as usize, hook as *const () as usize);
+    assert_eq!(loaded.1, userdata);
+    set_scene_hook(None, core::ptr::null_mut());
+    assert!(!scene_hook_registered(), "clearing the hook unregisters it");
+    assert!(load_scene_hook().is_none());
+}
+
+/// A scene hook that records nothing: the round-trip test only moves its address.
+unsafe extern "C" fn scene_hook_probe(
+    _device: *mut core::ffi::c_void,
+    _cmd_buf: *mut core::ffi::c_void,
+    _scene_color_tex: *mut core::ffi::c_void,
+    _scene_depth_tex: *mut core::ffi::c_void,
+    _fp_depth_tex: *mut core::ffi::c_void,
+    _info: *const SceneHookInfo,
+    _userdata: *mut core::ffi::c_void,
+) {
+}
