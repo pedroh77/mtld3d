@@ -883,12 +883,7 @@ fn encode_frame(
                 depth_capture_enabled.then_some(packet),
             );
         } else {
-            if capture.active_draws > 0
-                && capture.active_draws >= capture.best_score
-                && capture.active_depth_handle != 0
-            {
-                snapshot_active_depth(ctx.device, &cmd_buf, capture);
-            }
+            snapshot_active_run_before_reset(ctx.device, &cmd_buf, capture);
             capture.active_depth_handle = 0;
             capture.active_draws = 0;
         }
@@ -2848,6 +2843,58 @@ fn encode_leading_blits(
 /// says. A clear of an eligible depth texture first copies the depth the
 /// draws since the previous clear left behind, when that run is the best of
 /// the frame, so the copy is taken before the clear wipes it.
+/// Count how many commands in `commands` are actual draw calls.
+fn count_draw_commands(commands: &[Command]) -> u64 {
+    let draws = commands.iter().filter(|cmd| cmd.is_draw()).count();
+    u64::try_from(draws).expect("draw count fits u64")
+}
+
+/// Count real draw calls inside a pass descriptor's command array.
+///
+/// Counts only [`Command::is_draw`] entries rather than `pass.command_count`,
+/// which includes state binds (pipelines, textures, viewports, uniforms) that
+/// inflate small UI/menu passes by ~15-25x and would otherwise cross the scene
+/// depth draw thresholds.
+fn pass_draw_count(pass: &PassDescriptor) -> u64 {
+    if pass.commands_ptr == 0 || pass.command_count == 0 {
+        return 0;
+    }
+    // SAFETY: PE supplied `commands_ptr` as a `[Command; command_count]`
+    // buffer valid for the duration of `encode_frame` (same invariant as
+    // `encode_render_pass`).
+    let commands = unsafe {
+        core::slice::from_raw_parts(
+            pass.commands_ptr as *const Command,
+            pass.command_count as usize,
+        )
+    };
+    count_draw_commands(commands)
+}
+
+/// Snapshot the active depth run before a depth clear or mid-frame flush resets it.
+///
+/// Preserves the largest run as the world depth snapshot (`slots`) and, once a
+/// world snapshot exists, preserves the largest subsequent smaller run as the
+/// first-person depth snapshot (`fp_slots`) so post-FP clears or flushes do not
+/// wipe out the first-person depth mask needed by the scene hook.
+fn snapshot_active_run_before_reset(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    capture: &mut DepthCapture,
+) {
+    if capture.active_draws == 0 || capture.active_depth_handle == 0 {
+        return;
+    }
+    if capture.active_draws >= capture.best_score {
+        if snapshot_active_depth(device, cmd_buf, capture) {
+            capture.fp_score = 0;
+            capture.has_fp_snapshot = false;
+        }
+    } else if capture.has_snapshot && capture.active_draws >= capture.fp_score {
+        snapshot_active_fp_depth(device, cmd_buf, capture);
+    }
+}
+
 fn capture_depth_before_pass(
     device: &ProtocolObject<dyn MTLDevice>,
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -2866,14 +2913,23 @@ fn capture_depth_before_pass(
         return false;
     }
     if pass.depth_load_action == LoadAction::Clear {
-        if capture.active_draws > 0
-            && capture.active_draws >= capture.best_score
-            && capture.active_depth_handle != 0
-        {
-            snapshot_active_depth(device, cmd_buf, capture);
-        }
+        snapshot_active_run_before_reset(device, cmd_buf, capture);
         capture.active_draws = 0;
         capture.active_depth_handle = pass.depth_texture.raw();
+        capture.active_color_handle = pass.color_texture.raw();
+    } else if capture.has_snapshot
+        && capture.active_draws > 0
+        && pass.depth_texture.raw() == capture.active_depth_handle
+        && capture.active_color_handle != 0
+        && pass.color_texture.raw() != capture.active_color_handle
+    {
+        // A post-world pass on the same depth buffer that switches colour target
+        // (e.g. HDR tonemapping from an offscreen scene RT to the backbuffer) may
+        // draw fullscreen quads that overwrite depth with 0 or 1. Snapshot the
+        // first-person depth run before it can be clobbered.
+        snapshot_active_run_before_reset(device, cmd_buf, capture);
+        capture.active_draws = 0;
+        capture.active_color_handle = pass.color_texture.raw();
     }
     true
 }
@@ -2887,11 +2943,15 @@ fn capture_depth_after_pass(pass: &PassDescriptor, eligible: bool, capture: &mut
     if !eligible {
         return;
     }
-    let draws = u64::from(pass.command_count);
+    let draws = pass_draw_count(pass);
     if pass.depth_texture.raw() == capture.active_depth_handle {
         capture.active_draws += draws;
+        if capture.active_color_handle == 0 {
+            capture.active_color_handle = pass.color_texture.raw();
+        }
     } else if draws > capture.active_draws {
         capture.active_depth_handle = pass.depth_texture.raw();
+        capture.active_color_handle = pass.color_texture.raw();
         capture.active_draws = draws;
     }
 }
@@ -2918,6 +2978,30 @@ fn snapshot_active_depth(
     let copied = blit_depth_into_slot(device, cmd_buf, &active, capture);
     if copied {
         capture.best_score = capture.active_draws;
+    }
+    copied
+}
+
+/// Copy the active first-person depth run into this frame's FP snapshot slot.
+///
+/// Called before a post-FP depth clear or mid-frame flush resets `active_draws`,
+/// keeping the first-person depth available for the scene hook's GTAO mask.
+fn snapshot_active_fp_depth(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    capture: &mut DepthCapture,
+) -> bool {
+    // SAFETY: `active_depth_handle` was set by a depth pass of this frame, and
+    // `reset_frame` clears it before the next frame, so it names a texture the
+    // frame's submission keeps alive while this runs.
+    let Some(active) =
+        unsafe { MetalHandle::<MTLTextureKind>::new(capture.active_depth_handle) }.into_retained()
+    else {
+        return false;
+    };
+    let copied = blit_fp_depth_into_slot(device, cmd_buf, &active, capture);
+    if copied {
+        capture.fp_score = capture.active_draws;
     }
     copied
 }
@@ -3011,20 +3095,26 @@ const MIN_FALLBACK_DEPTH_DRAWS: u64 = 128;
 
 fn scene_hook_depths(capture: &DepthCapture) -> (SceneHookDepths, u64) {
     if capture.has_snapshot {
-        let world_depth = capture.slots[capture.slot_index].into_retained();
-        if capture.active_draws == 0 || capture.active_depth_handle == 0 {
-            return ((world_depth, None), capture.best_score);
-        }
-        let active = retained_depth(capture.active_depth_handle);
-        if capture.active_draws < capture.best_score {
-            // The snapshot holds the better run, and the run in flight is the
-            // first-person pass the frame drew on top of it.
-            ((world_depth, active), capture.best_score)
-        } else {
+        if capture.active_draws >= capture.best_score && capture.active_depth_handle != 0 {
             // The run in flight is the better one, so it is the world depth and
-            // the earlier run's snapshot is no separate first-person depth.
-            ((active, None), capture.active_draws)
+            // any earlier snapshot is no separate first-person depth.
+            return (
+                (retained_depth(capture.active_depth_handle), None),
+                capture.active_draws,
+            );
         }
+        let world_depth = capture.slots[capture.slot_index].into_retained();
+        let fp_depth = if capture.active_draws > 0
+            && capture.active_draws >= capture.fp_score
+            && capture.active_depth_handle != 0
+        {
+            retained_depth(capture.active_depth_handle)
+        } else if capture.has_fp_snapshot {
+            capture.fp_slots[capture.slot_index].into_retained()
+        } else {
+            None
+        };
+        ((world_depth, fp_depth), capture.best_score)
     } else if capture.active_draws > 0 && capture.active_depth_handle != 0 {
         ((retained_depth(capture.active_depth_handle), None), capture.active_draws)
     } else {
@@ -3112,16 +3202,16 @@ fn invoke_scene_hook(
 /// The copy is a blit of the whole level 0 into `cmd_buf`, so it runs after
 /// the render passes encoded before it. `false` when the slot cannot be
 /// allocated or the encoder cannot be made; the slot's contents are then unknown.
-fn blit_depth_into_slot(
+/// Blit `src_depth` into `target_slot`, reallocating the snapshot texture when needed.
+fn blit_depth_into_target(
     device: &ProtocolObject<dyn MTLDevice>,
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     src_depth: &ProtocolObject<dyn MTLTexture>,
-    capture: &mut DepthCapture,
+    target_slot: &mut MetalHandle<MTLTextureKind>,
 ) -> bool {
-    let index = capture.slot_index;
     let (width, height) = (src_depth.width(), src_depth.height());
     let (format, samples) = (src_depth.pixelFormat(), src_depth.sampleCount());
-    let fits = capture.slots[index].into_retained().is_some_and(|slot| {
+    let fits = target_slot.into_retained().is_some_and(|slot| {
         slot.width() == width
             && slot.height() == height
             && slot.pixelFormat() == format
@@ -3135,12 +3225,12 @@ fn blit_depth_into_slot(
             );
             return false;
         };
-        let previous = core::mem::replace(&mut capture.slots[index], texture);
+        let previous = core::mem::replace(target_slot, texture);
         // SAFETY: the previous slot held the retain its snapshot took; packets
         // and command buffers that read it keep their own.
         unsafe { previous.release_retain() };
     }
-    let Some(dst) = capture.slots[index].into_retained() else {
+    let Some(dst) = target_slot.into_retained() else {
         return false;
     };
     let Some(blit) = cmd_buf.blitCommandEncoder() else {
@@ -3164,8 +3254,36 @@ fn blit_depth_into_slot(
         );
     }
     blit.endEncoding();
-    capture.has_snapshot = true;
     true
+}
+
+fn blit_depth_into_slot(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    src_depth: &ProtocolObject<dyn MTLTexture>,
+    capture: &mut DepthCapture,
+) -> bool {
+    let index = capture.slot_index;
+    let copied = blit_depth_into_target(device, cmd_buf, src_depth, &mut capture.slots[index]);
+    if copied {
+        capture.has_snapshot = true;
+    }
+    copied
+}
+
+/// Blit `src_depth` into this frame's first-person depth snapshot slot.
+fn blit_fp_depth_into_slot(
+    device: &ProtocolObject<dyn MTLDevice>,
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    src_depth: &ProtocolObject<dyn MTLTexture>,
+    capture: &mut DepthCapture,
+) -> bool {
+    let index = capture.slot_index;
+    let copied = blit_depth_into_target(device, cmd_buf, src_depth, &mut capture.fp_slots[index]);
+    if copied {
+        capture.has_fp_snapshot = true;
+    }
+    copied
 }
 
 /// Copy the colour attachment of a scene-colour pass into this frame's slot.

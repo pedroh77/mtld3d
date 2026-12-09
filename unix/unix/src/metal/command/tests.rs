@@ -43,7 +43,7 @@ use std::{
 };
 
 use mtld3d_shared::{
-    ExtraColorDesc, MetalHandle, PassDescriptor,
+    Command, CommandType, ExtraColorDesc, MetalHandle, PassDescriptor,
     mtl::{BlockLayout, LoadAction, PixelFormat, PresentDebugFlags, StoreAction},
 };
 use objc2::{
@@ -61,12 +61,14 @@ use objc2_metal::{
 use objc2_metal_fx::MTLFXSpatialScalerColorProcessingMode;
 
 use super::{
-    CopyBufferEndpoint, CopyEndpoint, CopyRegion, CopyRejectReason, DeviceRecord, EncodeContext,
-    PendingCmdBuf, PresentGeometry, PresentRoute, SETTLED_PRESENTS, command_buffer_error,
-    commit_registered, copy_buffer_to_texture_reject, copy_texture_reject,
-    copy_texture_to_buffer_reject, encode_upload_cmd_buf, first_pending, geometry_settled,
+    CopyBufferEndpoint, CopyEndpoint, CopyRegion, CopyRejectReason, DepthCapture, DeviceRecord,
+    EncodeContext, PendingCmdBuf, PresentGeometry, PresentRoute, SETTLED_PRESENTS,
+    capture_depth_after_pass, capture_depth_before_pass, command_buffer_error, commit_registered,
+    copy_buffer_to_texture_reject, copy_texture_reject, copy_texture_to_buffer_reject,
+    count_draw_commands, encode_upload_cmd_buf, first_pending, geometry_settled,
     install_frame_handler, present_route, publish_idle_upload, readback_completed, retire_finished,
-    submit_frame, submit_frame_with, wait_for_gpu_retire,
+    scene_hook_depths, snapshot_active_run_before_reset, submit_frame, submit_frame_with,
+    wait_for_gpu_retire,
 };
 use crate::metal::{
     depth_transfer::PlanePool,
@@ -2640,5 +2642,230 @@ fn assert_texels_equal(actual: &[u8], expected: &[u8], bpp: usize, width: usize)
             &actual[first * bpp..(first + 1) * bpp],
             &expected[first * bpp..(first + 1) * bpp],
         );
+    }
+}
+
+/// Build a synthetic `Command` with only its `cmd` opcode populated.
+fn dummy_command(cmd_type: CommandType) -> Command {
+    // SAFETY: `Command` is `#[repr(C)]` plain integer/pointer fields, so zeroed
+    // bytes produce a valid default command before setting `cmd`.
+    let mut cmd: Command = unsafe { core::mem::zeroed() };
+    cmd.cmd = cmd_type as u32;
+    cmd
+}
+
+#[test]
+fn depth_capture_counts_only_draw_commands() {
+    let cmds = [
+        dummy_command(CommandType::SetViewport),
+        dummy_command(CommandType::SetDepthStencilState),
+        dummy_command(CommandType::DrawPrimitives),
+        dummy_command(CommandType::SetViewport),
+        dummy_command(CommandType::DrawIndexedPrimitives),
+        dummy_command(CommandType::DrawIndexedPrimitivesUp),
+        dummy_command(CommandType::SetScissorRect),
+    ];
+    assert_eq!(count_draw_commands(&cmds), 3);
+
+    let mut capture = DepthCapture::default();
+    // SAFETY: `PassDescriptor` is `#[repr(C)]` plain integer/pointer fields.
+    let mut pass: PassDescriptor = unsafe { core::mem::zeroed() };
+    // SAFETY: synthetic non-null raw handle used only for draw-count equality.
+    pass.depth_texture = unsafe { MetalHandle::new(0x1234) };
+    pass.commands_ptr = cmds.as_ptr() as u64;
+    pass.command_count = u32::try_from(cmds.len()).expect("slice len fits u32");
+    capture.active_depth_handle = pass.depth_texture.raw();
+
+    capture_depth_after_pass(&pass, true, &mut capture);
+    assert_eq!(capture.active_draws, 3);
+}
+
+#[test]
+fn depth_capture_preserves_fp_snapshot_across_subsequent_clear_and_flush() {
+    let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let queue = device.newCommandQueue().expect("command queue");
+    let cmd_buf = queue.commandBuffer().expect("command buffer");
+
+    let desc = objc2_metal::MTLTextureDescriptor::new();
+    desc.setPixelFormat(objc2_metal::MTLPixelFormat::Depth32Float);
+    // SAFETY: positive texture dimensions within Metal limits.
+    unsafe {
+        desc.setWidth(1280);
+        desc.setHeight(720);
+    }
+    desc.setUsage(
+        objc2_metal::MTLTextureUsage::RenderTarget | objc2_metal::MTLTextureUsage::ShaderRead,
+    );
+    desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
+    let depth_tex = device.newTextureWithDescriptor(&desc).expect("depth texture");
+    // SAFETY: transfers ownership of `depth_tex`'s retain, balanced by `release_retain()` below.
+    let depth_handle = unsafe {
+        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(depth_tex) as u64)
+    };
+
+    let world_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 120];
+    let fp_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 15];
+    let hud_cmds = vec![dummy_command(CommandType::DrawPrimitives); 4];
+
+    let mut capture = DepthCapture {
+        last_present_size: (1280, 720),
+        ..DepthCapture::default()
+    };
+
+    let make_pass = |load: LoadAction, cmds: &[Command]| {
+        // SAFETY: `PassDescriptor` is `#[repr(C)]` plain integer/pointer fields.
+        let mut pass: PassDescriptor = unsafe { core::mem::zeroed() };
+        pass.depth_texture = depth_handle;
+        pass.depth_load_action = load;
+        pass.commands_ptr = cmds.as_ptr() as u64;
+        pass.command_count = u32::try_from(cmds.len()).expect("slice len fits u32");
+        pass
+    };
+
+    // 1. World pass clears depth and draws 120 draw calls.
+    let world_pass = make_pass(LoadAction::Clear, &world_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &world_pass, &mut capture));
+    capture_depth_after_pass(&world_pass, true, &mut capture);
+
+    // 2. First-person pass clears depth (snapshotting world) and draws 15 draw calls.
+    let fp_pass = make_pass(LoadAction::Clear, &fp_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &fp_pass, &mut capture));
+    capture_depth_after_pass(&fp_pass, true, &mut capture);
+
+    // 3. Subsequent clear (e.g. HUD/post-FP clear) must snapshot FP depth into fp_slots.
+    let hud_clear = make_pass(LoadAction::Clear, &hud_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &hud_clear, &mut capture));
+    assert!(capture.has_fp_snapshot);
+    assert_eq!(capture.fp_score, 15);
+    capture_depth_after_pass(&hud_clear, true, &mut capture);
+
+    // 4. Mid-frame flush resets active_draws, yet scene_hook_depths still returns both world + fp.
+    snapshot_active_run_before_reset(&device, &cmd_buf, &mut capture);
+    capture.active_depth_handle = 0;
+    capture.active_draws = 0;
+
+    let ((world, fp), world_draws) = scene_hook_depths(&capture);
+    assert_eq!(world_draws, 120);
+    let world = world.expect("world depth snapshot");
+    let fp = fp.expect("first-person depth snapshot");
+    assert_ne!(core::ptr::from_ref(&*world), core::ptr::from_ref(&*fp));
+
+    // 5. A later larger world pass supersedes the earlier world snapshot and clears stale FP.
+    let bigger_world = vec![dummy_command(CommandType::DrawIndexedPrimitives); 200];
+    let big_pass = make_pass(LoadAction::Clear, &bigger_world);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &big_pass, &mut capture));
+    capture_depth_after_pass(&big_pass, true, &mut capture);
+    snapshot_active_run_before_reset(&device, &cmd_buf, &mut capture);
+    assert!(!capture.has_fp_snapshot);
+    assert_eq!(capture.fp_score, 0);
+
+    // SAFETY: balances `MetalHandle::from_retained(depth_tex)` created above.
+    unsafe { depth_handle.release_retain() };
+}
+
+#[test]
+fn depth_capture_preserves_fp_snapshot_across_color_target_switch() {
+    let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let Some(queue) = device.newCommandQueue() else {
+        return;
+    };
+    let Some(cmd_buf) = queue.commandBuffer() else {
+        return;
+    };
+    let desc = unsafe {
+        objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            objc2_metal::MTLPixelFormat::Depth32Float,
+            1280,
+            720,
+            false,
+        )
+    };
+    desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
+    desc.setUsage(
+        objc2_metal::MTLTextureUsage::RenderTarget | objc2_metal::MTLTextureUsage::ShaderRead,
+    );
+    let depth_tex = device
+        .newTextureWithDescriptor(&desc)
+        .expect("depth texture allocation");
+    // SAFETY: transfers ownership of `depth_tex`'s retain, balanced by `release_retain()` below.
+    let depth_handle = unsafe {
+        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(depth_tex) as u64)
+    };
+
+    let hdr_tex = texture_2d(
+        &device,
+        MTLPixelFormat::BGRA8Unorm,
+        (1280, 720),
+        MTLTextureUsage::RenderTarget,
+    );
+    // SAFETY: transfers ownership of `hdr_tex`'s retain, balanced by `release_retain()` below.
+    let hdr_rt = unsafe {
+        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(hdr_tex) as u64)
+    };
+    let bb_tex = texture_2d(
+        &device,
+        MTLPixelFormat::BGRA8Unorm,
+        (1280, 720),
+        MTLTextureUsage::RenderTarget,
+    );
+    // SAFETY: transfers ownership of `bb_tex`'s retain, balanced by `release_retain()` below.
+    let backbuffer = unsafe {
+        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(bb_tex) as u64)
+    };
+
+    let world_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 1019];
+    let fp_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 13];
+    let tonemap_cmds = vec![dummy_command(CommandType::DrawPrimitives); 2];
+
+    let mut capture = DepthCapture {
+        last_present_size: (1280, 720),
+        ..DepthCapture::default()
+    };
+
+    let make_pass = |color: MetalHandle<mtld3d_shared::MTLTextureKind>, load: LoadAction, cmds: &[Command]| {
+        // SAFETY: `PassDescriptor` is `#[repr(C)]` plain integer/pointer fields.
+        let mut pass: PassDescriptor = unsafe { core::mem::zeroed() };
+        pass.color_texture = color;
+        pass.depth_texture = depth_handle;
+        pass.depth_load_action = load;
+        pass.commands_ptr = cmds.as_ptr() as u64;
+        pass.command_count = u32::try_from(cmds.len()).expect("slice len fits u32");
+        pass
+    };
+
+    // 1. World pass into HDR RT.
+    let world_pass = make_pass(hdr_rt, LoadAction::Clear, &world_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &world_pass, &mut capture));
+    capture_depth_after_pass(&world_pass, true, &mut capture);
+
+    // 2. First-person pass into same HDR RT with cleared depth (snapshots world).
+    let fp_pass = make_pass(hdr_rt, LoadAction::Clear, &fp_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &fp_pass, &mut capture));
+    capture_depth_after_pass(&fp_pass, true, &mut capture);
+
+    // 3. HDR tonemap switches to backbuffer with depth Load — must snapshot FP depth first.
+    let tonemap_pass = make_pass(backbuffer, LoadAction::Load, &tonemap_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &tonemap_pass, &mut capture));
+    assert!(capture.has_fp_snapshot);
+    assert_eq!(capture.fp_score, 13);
+    capture_depth_after_pass(&tonemap_pass, true, &mut capture);
+
+    // 4. Scene hook receives world snapshot + pre-tonemap FP snapshot (not the clobbered live depth).
+    let ((world, fp), world_draws) = scene_hook_depths(&capture);
+    assert_eq!(world_draws, 1019);
+    let world = world.expect("world depth snapshot");
+    let fp = fp.expect("first-person depth snapshot");
+    assert_ne!(core::ptr::from_ref(&*world), core::ptr::from_ref(&*fp));
+    assert_ne!(core::ptr::from_ref(&*fp) as usize, depth_handle.raw() as usize);
+
+    // SAFETY: balances the three `MetalHandle::from_retained` calls created above.
+    unsafe {
+        depth_handle.release_retain();
+        hdr_rt.release_retain();
+        backbuffer.release_retain();
     }
 }

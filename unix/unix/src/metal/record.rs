@@ -78,6 +78,8 @@ pub fn is_scene_depth_candidate(width: u32, height: u32, last_present_size: (u32
 pub struct DepthCapture {
     /// The snapshot textures, private and sampleable, allocated when a copy needs them.
     pub slots: [MetalHandle<MTLTextureKind>; DEPTH_SNAPSHOT_SLOTS],
+    /// Snapshot textures for the first-person depth run drawn after the world pass.
+    pub fp_slots: [MetalHandle<MTLTextureKind>; DEPTH_SNAPSHOT_SLOTS],
     /// The slot this frame's copy goes to; advances once per presented frame.
     pub slot_index: usize,
     /// Width and height of the last frame's present texture, `(0, 0)` before one.
@@ -86,8 +88,14 @@ pub struct DepthCapture {
     pub best_score: u64,
     /// Whether `slots[slot_index]` holds this frame's snapshot.
     pub has_snapshot: bool,
+    /// Draw commands of the best first-person snapshot taken after the world snapshot.
+    pub fp_score: u64,
+    /// Whether `fp_slots[slot_index]` holds this frame's first-person depth snapshot.
+    pub has_fp_snapshot: bool,
     /// Raw handle of the eligible depth texture accumulating draws since the last clear.
     pub active_depth_handle: u64,
+    /// Raw handle of the colour texture bound to the active depth run.
+    pub active_color_handle: u64,
     /// Draw commands accumulated on `active_depth_handle` since the last clear.
     pub active_draws: u64,
 }
@@ -96,11 +104,15 @@ impl Default for DepthCapture {
     fn default() -> Self {
         Self {
             slots: [MetalHandle::NULL; DEPTH_SNAPSHOT_SLOTS],
+            fp_slots: [MetalHandle::NULL; DEPTH_SNAPSHOT_SLOTS],
             slot_index: 0,
             last_present_size: (0, 0),
             best_score: 0,
             has_snapshot: false,
+            fp_score: 0,
+            has_fp_snapshot: false,
             active_depth_handle: 0,
+            active_color_handle: 0,
             active_draws: 0,
         }
     }
@@ -114,7 +126,10 @@ impl DepthCapture {
     pub const fn reset_frame(&mut self) {
         self.best_score = 0;
         self.has_snapshot = false;
+        self.fp_score = 0;
+        self.has_fp_snapshot = false;
         self.active_depth_handle = 0;
+        self.active_color_handle = 0;
         self.active_draws = 0;
     }
 }
@@ -124,6 +139,11 @@ impl Drop for DepthCapture {
         for slot in self.slots {
             // SAFETY: each slot holds the retain its snapshot took; the packets
             // and command buffers that read it hold their own.
+            unsafe { slot.release_retain() };
+        }
+        for slot in self.fp_slots {
+            // SAFETY: each first-person slot holds the retain its snapshot took;
+            // command buffers that read it keep their own.
             unsafe { slot.release_retain() };
         }
     }
