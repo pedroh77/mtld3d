@@ -26,7 +26,7 @@ use super::*;
 /// readback copy in the exact-copy test of `command/tests.rs`.
 #[test]
 fn present_msl_compiles_under_metal() {
-    use objc2_metal::MTLCreateSystemDefaultDevice;
+    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLMathMode};
     let Some(device) = MTLCreateSystemDefaultDevice() else {
         eprintln!("MTLCreateSystemDefaultDevice returned nil, skipping");
         return;

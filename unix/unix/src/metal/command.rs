@@ -2895,6 +2895,18 @@ fn snapshot_active_run_before_reset(
     }
 }
 
+fn depth_matches_snapshot_samples(
+    depth_handle: MetalHandle<MTLTextureKind>,
+    capture: &DepthCapture,
+) -> bool {
+    let Some(depth) = depth_handle.into_retained() else {
+        return false;
+    };
+    capture.slots[capture.slot_index]
+        .into_retained()
+        .is_none_or(|snap| snap.sampleCount() == depth.sampleCount())
+}
+
 fn capture_depth_before_pass(
     device: &ProtocolObject<dyn MTLDevice>,
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -2907,9 +2919,37 @@ fn capture_depth_before_pass(
     let Some(depth) = pass.depth_texture.into_retained() else {
         return false;
     };
-    let width = u32::try_from(depth.width()).expect("a texture width fits u32");
-    let height = u32::try_from(depth.height()).expect("a texture height fits u32");
+    let depth_level = pass.depth_level();
+    let mut width = u32::try_from((depth.width() >> depth_level).max(1))
+        .expect("a texture width fits u32");
+    let mut height = u32::try_from((depth.height() >> depth_level).max(1))
+        .expect("a texture height fits u32");
+    if !pass.color_texture.is_null()
+        && let Some(color) = pass.color_texture.into_retained()
+    {
+        let color_level = pass.color_level();
+        width = width.min(
+            u32::try_from((color.width() >> color_level).max(1))
+                .expect("a texture width fits u32"),
+        );
+        height = height.min(
+            u32::try_from((color.height() >> color_level).max(1))
+                .expect("a texture height fits u32"),
+        );
+    }
     if !is_scene_depth_candidate(width, height, capture.last_present_size) {
+        // A smaller offscreen/shadow pass bound alongside the full-size AutoDepthStencil
+        // (e.g. a 1024x1024 RT with a 1920x1200 depth buffer) is never the main 3D scene,
+        // but if it clears the active depth buffer, snapshot the active run first so the
+        // partial clear cannot clobber it.
+        if pass.depth_load_action == LoadAction::Clear
+            && pass.depth_texture.raw() == capture.active_depth_handle
+        {
+            snapshot_active_run_before_reset(device, cmd_buf, capture);
+            capture.active_draws = 0;
+            capture.active_depth_handle = 0;
+            capture.active_color_handle = 0;
+        }
         return false;
     }
     if pass.depth_load_action == LoadAction::Clear {
@@ -2937,8 +2977,10 @@ fn capture_depth_before_pass(
 /// Credit an encoded pass's draws to the scene depth it wrote, after it encodes.
 ///
 /// The draws stay with the depth texture they accumulate on: the same
-/// texture adds to its run, and a different one takes the run over only when
-/// this pass has more draws than the run it ends.
+/// texture adds to its run, while an uncleared `Load` pass on a different depth
+/// texture cannot hijack an already-active depth run or a mismatched-sample
+/// world snapshot (e.g. a 1x backbuffer depth left stale after a 3D menu while
+/// the world renders into an MSAA depth buffer).
 fn capture_depth_after_pass(pass: &PassDescriptor, eligible: bool, capture: &mut DepthCapture) {
     if !eligible {
         return;
@@ -2949,7 +2991,10 @@ fn capture_depth_after_pass(pass: &PassDescriptor, eligible: bool, capture: &mut
         if capture.active_color_handle == 0 {
             capture.active_color_handle = pass.color_texture.raw();
         }
-    } else if draws > capture.active_draws {
+    } else if capture.active_depth_handle == 0
+        && draws > capture.active_draws
+        && (!capture.has_snapshot || depth_matches_snapshot_samples(pass.depth_texture, capture))
+    {
         capture.active_depth_handle = pass.depth_texture.raw();
         capture.active_color_handle = pass.color_texture.raw();
         capture.active_draws = draws;

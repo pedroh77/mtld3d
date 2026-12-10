@@ -72,6 +72,7 @@ use super::{
 };
 use crate::metal::{
     depth_transfer::PlanePool,
+    handle::ReleaseRetain,
     submission::{FrameSubmission, RetirementCounter, SubmissionOutcome, SubmitDescription},
     transient::{SubmitStamp, UploadRing},
 };
@@ -2702,7 +2703,7 @@ fn depth_capture_preserves_fp_snapshot_across_subsequent_clear_and_flush() {
     let depth_tex = device.newTextureWithDescriptor(&desc).expect("depth texture");
     // SAFETY: transfers ownership of `depth_tex`'s retain, balanced by `release_retain()` below.
     let depth_handle = unsafe {
-        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(depth_tex) as u64)
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(depth_tex) as u64)
     };
 
     let world_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 120];
@@ -2793,7 +2794,7 @@ fn depth_capture_preserves_fp_snapshot_across_color_target_switch() {
         .expect("depth texture allocation");
     // SAFETY: transfers ownership of `depth_tex`'s retain, balanced by `release_retain()` below.
     let depth_handle = unsafe {
-        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(depth_tex) as u64)
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(depth_tex) as u64)
     };
 
     let hdr_tex = texture_2d(
@@ -2804,7 +2805,7 @@ fn depth_capture_preserves_fp_snapshot_across_color_target_switch() {
     );
     // SAFETY: transfers ownership of `hdr_tex`'s retain, balanced by `release_retain()` below.
     let hdr_rt = unsafe {
-        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(hdr_tex) as u64)
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(hdr_tex) as u64)
     };
     let bb_tex = texture_2d(
         &device,
@@ -2814,7 +2815,7 @@ fn depth_capture_preserves_fp_snapshot_across_color_target_switch() {
     );
     // SAFETY: transfers ownership of `bb_tex`'s retain, balanced by `release_retain()` below.
     let backbuffer = unsafe {
-        MetalHandle::<mtld3d_shared::MTLTextureKind>::new(Retained::into_raw(bb_tex) as u64)
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(bb_tex) as u64)
     };
 
     let world_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 1019];
@@ -2826,7 +2827,7 @@ fn depth_capture_preserves_fp_snapshot_across_color_target_switch() {
         ..DepthCapture::default()
     };
 
-    let make_pass = |color: MetalHandle<mtld3d_shared::MTLTextureKind>, load: LoadAction, cmds: &[Command]| {
+    let make_pass = |color: MetalHandle<mtld3d_shared::mtl_handle::MTLTextureKind>, load: LoadAction, cmds: &[Command]| {
         // SAFETY: `PassDescriptor` is `#[repr(C)]` plain integer/pointer fields.
         let mut pass: PassDescriptor = unsafe { core::mem::zeroed() };
         pass.color_texture = color;
@@ -2867,5 +2868,118 @@ fn depth_capture_preserves_fp_snapshot_across_color_target_switch() {
         depth_handle.release_retain();
         hdr_rt.release_retain();
         backbuffer.release_retain();
+    }
+}
+
+#[test]
+fn depth_capture_ignores_smaller_rt_and_non_msaa_load_hijack() {
+    let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let Some(queue) = device.newCommandQueue() else {
+        return;
+    };
+    let Some(cmd_buf) = queue.commandBuffer() else {
+        return;
+    };
+
+    let make_tex = |format: MTLPixelFormat, width: usize, height: usize, samples: usize, usage: MTLTextureUsage| {
+        let desc = objc2_metal::MTLTextureDescriptor::new();
+        desc.setPixelFormat(format);
+        // SAFETY: valid 2D or 2D-multisample descriptor within Metal limits.
+        unsafe {
+            desc.setWidth(width);
+            desc.setHeight(height);
+            desc.setSampleCount(samples);
+        }
+        if samples > 1 {
+            desc.setTextureType(objc2_metal::MTLTextureType::Type2DMultisample);
+        }
+        desc.setStorageMode(MTLStorageMode::Private);
+        desc.setUsage(usage);
+        let tex = device
+            .newTextureWithDescriptor(&desc)
+            .expect("test texture allocation");
+        // SAFETY: transfers ownership of `tex`'s retain, balanced by `release_retain()` below.
+        unsafe {
+            MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(tex) as u64)
+        }
+    };
+
+    let depth_usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+    let d_msaa = make_tex(MTLPixelFormat::Depth32Float, 1920, 1200, 4, depth_usage);
+    let c_msaa = make_tex(MTLPixelFormat::BGRA8Unorm, 1920, 1200, 4, MTLTextureUsage::RenderTarget);
+    let d_bb = make_tex(MTLPixelFormat::Depth32Float, 1920, 1200, 1, depth_usage);
+    let c_small = make_tex(MTLPixelFormat::BGRA8Unorm, 1024, 1024, 1, MTLTextureUsage::RenderTarget);
+    let c_bb = make_tex(MTLPixelFormat::BGRA8Unorm, 1920, 1200, 1, MTLTextureUsage::RenderTarget);
+
+    let world_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 80];
+    let fp_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 10];
+    let offscreen_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 120];
+
+    let mut capture = DepthCapture {
+        last_present_size: (1920, 1200),
+        ..DepthCapture::default()
+    };
+
+    let make_pass = |color: MetalHandle<mtld3d_shared::mtl_handle::MTLTextureKind>,
+                     depth: MetalHandle<mtld3d_shared::mtl_handle::MTLTextureKind>,
+                     load: LoadAction,
+                     cmds: &[Command]| {
+        // SAFETY: `PassDescriptor` is `#[repr(C)]` plain integer/pointer fields.
+        let mut pass: PassDescriptor = unsafe { core::mem::zeroed() };
+        pass.color_texture = color;
+        pass.depth_texture = depth;
+        pass.depth_load_action = load;
+        pass.commands_ptr = cmds.as_ptr() as u64;
+        pass.command_count = u32::try_from(cmds.len()).expect("slice len fits u32");
+        pass
+    };
+
+    // 1. MSAA 4x world pass (80 draws) + MSAA 4x FP pass (10 draws).
+    let world_pass = make_pass(c_msaa, d_msaa, LoadAction::Clear, &world_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &world_pass, &mut capture));
+    capture_depth_after_pass(&world_pass, true, &mut capture);
+
+    let fp_pass = make_pass(c_msaa, d_msaa, LoadAction::Clear, &fp_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &fp_pass, &mut capture));
+    capture_depth_after_pass(&fp_pass, true, &mut capture);
+
+    // 2. Smaller 1024x1024 RT bound with 1920x1200 non-MSAA backbuffer depth must be rejected.
+    let small_rt_pass = make_pass(c_small, d_bb, LoadAction::Clear, &offscreen_cmds);
+    assert!(!capture_depth_before_pass(&device, &cmd_buf, &small_rt_pass, &mut capture));
+    capture_depth_after_pass(&small_rt_pass, false, &mut capture);
+    assert_eq!(capture.active_depth_handle, d_msaa.raw());
+
+    // 3. Full-size non-MSAA Load pass on d_bb while d_msaa is active must not hijack active run.
+    let bb_load_pass = make_pass(c_bb, d_bb, LoadAction::Load, &offscreen_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &bb_load_pass, &mut capture));
+    capture_depth_after_pass(&bb_load_pass, true, &mut capture);
+    assert_eq!(capture.active_depth_handle, d_msaa.raw());
+
+    // 4. After a mid-frame flush resets active_depth_handle, a non-MSAA Load pass on d_bb must
+    // still not be adopted when the world snapshot is MSAA 4x.
+    snapshot_active_run_before_reset(&device, &cmd_buf, &mut capture);
+    capture.active_depth_handle = 0;
+    capture.active_color_handle = 0;
+    capture.active_draws = 0;
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &bb_load_pass, &mut capture));
+    capture_depth_after_pass(&bb_load_pass, true, &mut capture);
+    assert_eq!(capture.active_depth_handle, 0);
+
+    let ((world, fp), world_draws) = scene_hook_depths(&capture);
+    assert_eq!(world_draws, 80);
+    let world = world.expect("MSAA world depth snapshot");
+    let fp = fp.expect("MSAA first-person depth snapshot");
+    assert_eq!(world.sampleCount(), 4);
+    assert_eq!(fp.sampleCount(), 4);
+
+    // SAFETY: balances the five `MetalHandle` retains created above.
+    unsafe {
+        d_msaa.release_retain();
+        c_msaa.release_retain();
+        d_bb.release_retain();
+        c_small.release_retain();
+        c_bb.release_retain();
     }
 }
