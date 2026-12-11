@@ -50,8 +50,8 @@ pub use mtld3d_shared::perf::init_tracking_enabled;
 pub use pipeline::{create_render_pipeline, destroy_render_pipeline};
 pub use presenter::{
     PresentHookFn, PresentTemporalInfo, SceneHookFn, SceneHookInfo, current_present_depth,
-    current_present_scene_color, current_present_temporal_info, load_scene_hook,
-    scene_hook_registered, set_depth_capture_enabled, set_present_hook,
+    current_present_scene_color, current_present_temporal_info, depth_capture_enabled,
+    load_scene_hook, scene_hook_registered, set_depth_capture_enabled, set_present_hook,
     set_scene_color_capture_enabled, set_scene_hook, set_wait_policy, wait_for_present_idle,
 };
 pub use record::DeviceRecord;

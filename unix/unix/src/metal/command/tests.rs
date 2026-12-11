@@ -2983,3 +2983,107 @@ fn depth_capture_ignores_smaller_rt_and_non_msaa_load_hijack() {
         c_bb.release_retain();
     }
 }
+
+#[test]
+fn depth_capture_preserves_msaa_fp_snapshot_across_depthless_bloom_and_same_target_composite() {
+    let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let Some(queue) = device.newCommandQueue() else {
+        return;
+    };
+    let Some(cmd_buf) = queue.commandBuffer() else {
+        return;
+    };
+
+    let make_tex = |format: MTLPixelFormat, width: usize, height: usize, samples: usize, usage: MTLTextureUsage| {
+        let desc = objc2_metal::MTLTextureDescriptor::new();
+        desc.setPixelFormat(format);
+        // SAFETY: valid 2D or 2D-multisample descriptor within Metal limits.
+        unsafe {
+            desc.setWidth(width);
+            desc.setHeight(height);
+            desc.setSampleCount(samples);
+        }
+        if samples > 1 {
+            desc.setTextureType(objc2_metal::MTLTextureType::Type2DMultisample);
+        }
+        desc.setStorageMode(MTLStorageMode::Private);
+        desc.setUsage(usage);
+        let tex = device
+            .newTextureWithDescriptor(&desc)
+            .expect("test texture allocation");
+        // SAFETY: transfers ownership of `tex`'s retain, balanced by `release_retain()` below.
+        unsafe {
+            MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(tex) as u64)
+        }
+    };
+
+    let depth_usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+    let d_msaa = make_tex(MTLPixelFormat::Depth32Float, 1920, 1200, 4, depth_usage);
+    let c_msaa = make_tex(MTLPixelFormat::BGRA8Unorm, 1920, 1200, 4, MTLTextureUsage::RenderTarget);
+    let c_bloom = make_tex(MTLPixelFormat::BGRA8Unorm, 480, 300, 1, MTLTextureUsage::RenderTarget);
+
+    let world_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 1000];
+    let fp_cmds = vec![dummy_command(CommandType::DrawIndexedPrimitives); 13];
+    let bloom_cmds = vec![dummy_command(CommandType::DrawPrimitives); 2];
+
+    let mut capture = DepthCapture {
+        last_present_size: (1920, 1200),
+        ..DepthCapture::default()
+    };
+
+    let make_pass = |color: MetalHandle<mtld3d_shared::mtl_handle::MTLTextureKind>,
+                     depth: MetalHandle<mtld3d_shared::mtl_handle::MTLTextureKind>,
+                     load: LoadAction,
+                     cmds: &[Command]| {
+        // SAFETY: `PassDescriptor` is `#[repr(C)]` plain integer/pointer fields.
+        let mut pass: PassDescriptor = unsafe { core::mem::zeroed() };
+        pass.color_texture = color;
+        pass.depth_texture = depth;
+        pass.depth_load_action = load;
+        pass.commands_ptr = cmds.as_ptr() as u64;
+        pass.command_count = u32::try_from(cmds.len()).expect("slice len fits u32");
+        pass
+    };
+
+    // 1. MSAA 4x world pass into MSAA backbuffer.
+    let world_pass = make_pass(c_msaa, d_msaa, LoadAction::Clear, &world_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &world_pass, &mut capture));
+    capture_depth_after_pass(&world_pass, true, &mut capture);
+
+    // 2. MSAA 4x first-person pass into the same MSAA backbuffer (snapshots world).
+    let fp_pass = make_pass(c_msaa, d_msaa, LoadAction::Clear, &fp_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &fp_pass, &mut capture));
+    capture_depth_after_pass(&fp_pass, true, &mut capture);
+
+    // 3. Offscreen 1x Bloom blur pass drops MSAA depth (depth = NULL) — must snapshot FP depth.
+    let bloom_blur = make_pass(c_bloom, MetalHandle::NULL, LoadAction::DontCare, &bloom_cmds);
+    assert!(!capture_depth_before_pass(&device, &cmd_buf, &bloom_blur, &mut capture));
+    assert!(capture.has_fp_snapshot);
+    assert_eq!(capture.fp_score, 13);
+    capture_depth_after_pass(&bloom_blur, false, &mut capture);
+
+    // 4. Bloom composite returns to the SAME MSAA backbuffer with LoadAction::Load and draws
+    // fullscreen quads that can clobber live `d_msaa`.
+    let bloom_composite = make_pass(c_msaa, d_msaa, LoadAction::Load, &bloom_cmds);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &bloom_composite, &mut capture));
+    capture_depth_after_pass(&bloom_composite, true, &mut capture);
+
+    // 5. Scene hook receives world MSAA snapshot + pre-Bloom FP MSAA snapshot (not live `d_msaa`).
+    let ((world, fp), world_draws) = scene_hook_depths(&capture);
+    assert_eq!(world_draws, 1000);
+    let world = world.expect("MSAA world depth snapshot");
+    let fp = fp.expect("MSAA first-person depth snapshot");
+    assert_eq!(world.sampleCount(), 4);
+    assert_eq!(fp.sampleCount(), 4);
+    assert_ne!(core::ptr::from_ref(&*world), core::ptr::from_ref(&*fp));
+    assert_ne!(core::ptr::from_ref(&*fp) as usize, d_msaa.raw() as usize);
+
+    // SAFETY: balances the three `MetalHandle` retains created above.
+    unsafe {
+        d_msaa.release_retain();
+        c_msaa.release_retain();
+        c_bloom.release_retain();
+    }
+}

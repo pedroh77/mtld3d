@@ -4356,6 +4356,22 @@ impl FrameEncoder {
         planes.set(ClearPlanes::DEPTH, depth.is_some());
         planes.set(ClearPlanes::STENCIL, stencil.is_some());
         self.note_depth_stencil_cleared(planes);
+        if depth.is_some()
+            && self.pass_state.pass_binds_depth()
+            && !self.pass_state.current_pass_closed()
+            && self
+                .pass_state
+                .passes()
+                .last()
+                .is_some_and(|p| p.commands().len() > 1)
+            && (crate::metal::depth_capture_enabled() || crate::metal::scene_hook_registered())
+        {
+            // Break the open pass before a whole-attachment depth clear so the
+            // submit thread observes `LoadAction::Clear` instead of an in-pass
+            // clear-quad and can snapshot the preceding depth run (world or
+            // first-person) before it is wiped.
+            self.end_current_pass("scene_depth_clear");
+        }
         match (depth, stencil) {
             (Some(depth), Some(stencil)) => self.clear_depth_stencil(depth, stencil),
             (Some(depth), None) => self.clear_depth(depth),

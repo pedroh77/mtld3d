@@ -2914,6 +2914,20 @@ fn capture_depth_before_pass(
     capture: &mut DepthCapture,
 ) -> bool {
     if pass.depth_texture.is_null() {
+        // An offscreen post-process pass (e.g. Oblivion MSAA Bloom downscale/blur
+        // on 1x RTs where the MSAA depth attachment is dropped) leaves the main
+        // depth buffer untouched, then composites back onto the same MSAA colour
+        // target with `LoadAction::Load`, which can overwrite first-person depth
+        // with fullscreen-quad Z. Snapshot an active post-world (FP) run before
+        // the offscreen sequence begins.
+        if capture.has_snapshot
+            && capture.active_draws > 0
+            && capture.active_draws < capture.best_score
+            && capture.active_depth_handle != 0
+        {
+            snapshot_active_run_before_reset(device, cmd_buf, capture);
+            capture.active_draws = 0;
+        }
         return false;
     }
     let Some(depth) = pass.depth_texture.into_retained() else {
@@ -2941,7 +2955,9 @@ fn capture_depth_before_pass(
         // A smaller offscreen/shadow pass bound alongside the full-size AutoDepthStencil
         // (e.g. a 1024x1024 RT with a 1920x1200 depth buffer) is never the main 3D scene,
         // but if it clears the active depth buffer, snapshot the active run first so the
-        // partial clear cannot clobber it.
+        // partial clear cannot clobber it. Also snapshot an active post-world (FP) run
+        // before switching away to a smaller offscreen pass so a subsequent return to the
+        // same colour target (e.g. Bloom composite) cannot clobber it.
         if pass.depth_load_action == LoadAction::Clear
             && pass.depth_texture.raw() == capture.active_depth_handle
         {
@@ -2949,6 +2965,13 @@ fn capture_depth_before_pass(
             capture.active_draws = 0;
             capture.active_depth_handle = 0;
             capture.active_color_handle = 0;
+        } else if capture.has_snapshot
+            && capture.active_draws > 0
+            && capture.active_draws < capture.best_score
+            && capture.active_depth_handle != 0
+        {
+            snapshot_active_run_before_reset(device, cmd_buf, capture);
+            capture.active_draws = 0;
         }
         return false;
     }
@@ -3150,7 +3173,7 @@ fn scene_hook_depths(capture: &DepthCapture) -> (SceneHookDepths, u64) {
         }
         let world_depth = capture.slots[capture.slot_index].into_retained();
         let fp_depth = if capture.active_draws > 0
-            && capture.active_draws >= capture.fp_score
+            && (!capture.has_fp_snapshot || capture.active_draws > capture.fp_score)
             && capture.active_depth_handle != 0
         {
             retained_depth(capture.active_depth_handle)
