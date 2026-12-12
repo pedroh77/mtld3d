@@ -6210,6 +6210,65 @@ fn a_read_after_a_pending_clear_resolves_the_clear_only_pass() {
 }
 
 #[test]
+fn a_read_after_a_depth_only_clear_resolves_the_preceding_draw_pass() {
+    // Scene pass draws into an MSAA RT, `scene_depth_clear` closes it before a
+    // depth-only `Clear` (e.g. first-person pass with no draws), then
+    // `StretchRect` calls `flush_pending_clears` + `note_msaa_read`. The
+    // 0-draw `color_load=Load` pass never wrote colour, so the resolve must
+    // stay on the draw pass instead of turning into a 0-draw Load+Resolve pass
+    // that Apple Silicon TBDR can elide.
+    let mut s = fresh_multisampled();
+    s.emit_command(dummy_draw());
+    s.end_current_pass("scene_depth_clear");
+    s.clear_depth(f32::to_bits(1.0));
+    s.flush_pending_clears();
+    s.note_msaa_read(backbuffer());
+    s.coalesce_clear_only_passes();
+    s.finalize_store_actions(false);
+    s.strip_dead_color_in_clear_only_passes();
+    s.cull_dead_clear_only_passes();
+
+    assert_eq!(
+        s.passes().len(),
+        1,
+        "the 0-draw depth-clear pass is culled after losing its unused colour"
+    );
+    assert_eq!(
+        s.passes()[0].color_resolve_texture(),
+        backbuffer(),
+        "the preceding draw pass takes the MSAA resolve"
+    );
+}
+
+#[test]
+fn rule_e_keeps_a_clear_only_pass_carrying_an_msaa_resolve() {
+    // A clear-only pass that already carries an MSAA colour resolve must not
+    // be folded away by Rule E when a later pass reattaches the same depth
+    // target with `Load`.
+    let mut s = fresh_multisampled();
+    s.clear_color(0, 0, 255, 255);
+    s.clear_depth(f32::to_bits(1.0));
+    s.flush_pending_clears();
+    s.note_msaa_read(backbuffer());
+    // Reopen a later pass with the same depth (Load) so Rule E would have a
+    // merge target if it ignored `color_resolve_texture`.
+    s.emit_command(dummy_draw());
+    s.end_current_pass("test");
+    s.coalesce_clear_only_passes();
+
+    assert_eq!(
+        s.passes().len(),
+        2,
+        "Rule E must preserve a clear-only pass that carries an MSAA resolve"
+    );
+    assert_eq!(
+        s.passes()[0].color_resolve_texture(),
+        backbuffer(),
+        "the resolve stays attached to the clear-only pass"
+    );
+}
+
+#[test]
 fn a_depth_attachment_that_disagrees_on_samples_is_dropped() {
     // The depth surface is single-sampled while render target 0 is 4x: Metal
     // rejects such a pass outright, so the attachment goes rather than the
