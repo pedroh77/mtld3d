@@ -5879,6 +5879,10 @@ impl PassState {
             let p = &self.passes[i];
             let has_draw = !p.leading_blits.is_empty()
                 || p.capture_scene_color
+                || !p.color_resolve_texture.is_null()
+                || p.extra_color
+                    .iter()
+                    .any(|a| !a.resolve_texture.is_null())
                 || p.commands.iter().any(Command::is_draw);
             // Any colour target of the pass with a Clear makes the colour
             // side a candidate; the whole set then moves together.
@@ -6596,7 +6600,11 @@ impl PassState {
         let mut resolved: FxHashSet<(MetalHandle<MTLTextureKind>, u32)> =
             FxHashSet::with_capacity_and_hasher(self.seen_color_rts.len(), FxBuildHasher);
         for pass in self.passes.iter_mut().rev() {
+            let has_draw = pass.commands.iter().any(Command::is_draw);
+            let color_writes =
+                has_draw || pass.capture_scene_color || matches!(pass.color_load, ColorLoad::Clear { .. });
             if !pass.color_msaa_texture.is_null()
+                && color_writes
                 && resolved.insert((pass.color_texture, pass.color_subresource))
             {
                 pass.color_resolve_texture = pass.color_resolve_view();
@@ -6611,7 +6619,9 @@ impl PassState {
                 }
             }
             for attachment in &mut pass.extra_color {
+                let extra_writes = has_draw || matches!(attachment.load, ColorLoad::Clear { .. });
                 if !attachment.msaa_texture.is_null()
+                    && extra_writes
                     && resolved.insert((attachment.texture, attachment.subresource))
                 {
                     attachment.resolve_texture = attachment.resolve_view();
@@ -6626,21 +6636,30 @@ impl PassState {
     /// Resolve `texture` now, because something is about to read it mid-submission.
     ///
     /// `texture` is the single-sample twin, the handle every reader knows.
-    /// The most recent pass that rendered into its multisampled companion
-    /// takes the resolve; a target with no multisampled companion, or one no
-    /// pass has touched yet, is a no-op. Called from the `StretchRect` path,
-    /// which orders its blit after the passes already recorded.
+    /// The most recent pass that rendered into (or cleared) its multisampled companion
+    /// takes the resolve; a 0-draw pass that only loaded colour (e.g. a depth-only
+    /// clear flushed after `scene_depth_clear`) is skipped so the resolve stays on the
+    /// pass that actually drew and Apple Silicon TBDR cannot elide a 0-draw Load+Resolve.
     pub fn note_msaa_read(&mut self, texture: MetalHandle<MTLTextureKind>) {
         if texture.is_null() {
             return;
         }
         for pass in self.passes.iter_mut().rev() {
-            if pass.color_texture == texture && !pass.color_msaa_texture.is_null() {
+            let has_draw = pass.commands.iter().any(Command::is_draw);
+            if pass.color_texture == texture
+                && !pass.color_msaa_texture.is_null()
+                && (has_draw
+                    || pass.capture_scene_color
+                    || matches!(pass.color_load, ColorLoad::Clear { .. }))
+            {
                 pass.color_resolve_texture = pass.color_resolve_view();
                 return;
             }
             for attachment in &mut pass.extra_color {
-                if attachment.texture == texture && !attachment.msaa_texture.is_null() {
+                if attachment.texture == texture
+                    && !attachment.msaa_texture.is_null()
+                    && (has_draw || matches!(attachment.load, ColorLoad::Clear { .. }))
+                {
                     attachment.resolve_texture = attachment.resolve_view();
                     return;
                 }
