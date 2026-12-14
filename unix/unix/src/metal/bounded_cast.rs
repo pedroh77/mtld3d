@@ -47,3 +47,11 @@ pub const fn f64_to_f32(v: f64) -> f32 {
 pub const fn i32_to_f32(v: i32) -> f32 {
     v as f32
 }
+
+/// `u32 → f32` narrowing.
+///
+/// Caller establishes the value is a texture dimension, well inside the f32
+/// mantissa (< 2^24), so the cast is exact.
+pub const fn u32_to_f32(v: u32) -> f32 {
+    v as f32
+}

@@ -54,11 +54,14 @@ impl DeviceInner {
 
     /// Open a span ahead of a depth or stencil clear, if its pass is mixed.
     ///
-    /// When `clear_full_planes` is `Some((clears_z, clears_s))` (a whole-target clear with
-    /// no explicit rects and scissor off) and the current viewport covers the plane's
-    /// logical extent while overwriting every active plane (`clears_z && (!has_stencil || clears_s)`),
-    /// the inbound depth transfer into the plane is skipped since the clear immediately
-    /// overwrites the whole plane.
+    /// Open a span for a clear that overwrites whole planes, skipping the inbound transfer.
+    ///
+    /// `clear_full_planes` is `Some((clears_z, clears_s))` for a whole-target clear:
+    /// no explicit rects, scissor off, and a viewport covering the plane's logical
+    /// extent while overwriting every active plane
+    /// (`clears_z && (!has_stencil || clears_s)`). The inbound depth transfer into
+    /// the plane is then skipped, since the clear immediately overwrites the whole
+    /// plane.
     pub fn open_depth_span_for_clear(&mut self, clear_full_planes: Option<(bool, bool)>) {
         if !self.flags.contains(DeviceFlags::SCALED_SURFACES)
             || self.depth_plane.rules_out_span()
@@ -205,8 +208,7 @@ impl DeviceInner {
         );
     }
 
-    /// Close the open span (or reattach a detached depth surface): carry the plane back if
-    /// needed and bind the surface again.
+    /// Close the open span (or reattach a detached depth surface): carry the plane back and rebind.
     ///
     /// Called before anything replaces render target 0 or the depth binding,
     /// before a `StretchRect` that copies a depth surface or a RESZ resolve,

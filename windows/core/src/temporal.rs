@@ -1,5 +1,4 @@
-//! Host-tunable settings and scene-camera plumbing for temporal upscaling
-//! (MetalFX Temporal).
+//! Host-tunable settings and scene-camera plumbing for temporal upscaling (MetalFX Temporal).
 //!
 //! The host (MacBeth) pushes a [`Mtld3dTemporalConfig`] and registers a
 //! [`Mtld3dCameraProviderFn`] that reports the game's scene camera per frame.
@@ -81,8 +80,10 @@ pub struct Mtld3dSceneCamera {
     pub view_proj: [f32; 16],
     /// Camera world position. Valid when `has_cam != 0`.
     pub pos: [f64; 3],
-    /// Camera basis and frustum: dir (0..3), up (3..6), right (6..9), then
-    /// left, right, top, bottom, near, far (9..15). Valid when `has_cam != 0`.
+    /// Camera basis and frustum, valid when `has_cam != 0`.
+    ///
+    /// dir (0..3), up (3..6), right (6..9), then left, right, top, bottom, near, far
+    /// (9..15).
     pub cam: [f32; 15],
     pub has_vp: u32,
     pub has_cam: u32,
@@ -379,7 +380,7 @@ bitflags! {
     pub struct UpscaleFlags: u8 {
         /// Use the temporal path. Clear when the scene is upscaled spatially.
         const USE_TEMPORAL = 1 << 0;
-        /// Discard the history: the first frame, a skipped frame, a singular matrix or a camera cut.
+        /// Discard the history: the first frame, a skipped frame, a singular matrix or a cut.
         const RESET = 1 << 1;
         /// Motion comes from the camera pair in `cam_params`, not from `reproj_matrix`.
         const USE_CAM_MOTION = 1 << 2;
@@ -628,7 +629,7 @@ pub struct TemporalFrameState {
     flags: TemporalFlags,
     jit_x: f32,
     jit_y: f32,
-    /// The scaled depth a jittered draw last drew into, its size and whether it has a stencil plane.
+    /// The scaled depth a jittered draw last drew into, its size, and its stencil plane.
     scene_depth: Option<MetalHandle<MTLTextureKind>>,
     /// Non-zero when the scaled scene depth is a texture-backed depth surface (`TextureId`).
     scene_depth_tex_id: Option<u64>,
@@ -837,7 +838,7 @@ impl TemporalFrameState {
         };
     }
 
-    /// Record that a jittered draw ran into `depth`, which is the depth the next first-person clear checks.
+    /// Record that a jittered draw ran into `depth`, the depth the next first-person clear checks.
     pub fn note_scaled_draw(
         &mut self,
         depth: MetalHandle<MTLTextureKind>,
@@ -860,7 +861,7 @@ impl TemporalFrameState {
         self.scene_depth_has_stencil = has_stencil;
     }
 
-    /// Whether a depth clear of texture-backed depth `tex_id` takes a copy of the world's depth first.
+    /// Whether a depth clear of texture-backed depth `tex_id` first copies the world's depth.
     #[must_use]
     pub const fn wants_world_depth_tex(
         &self,

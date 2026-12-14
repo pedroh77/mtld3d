@@ -833,8 +833,7 @@ pub struct DeviceInner {
     /// `device/depth_plane.rs` opens and closes its spans; the bindings
     /// above keep naming the depth surface the application bound.
     depth_plane: mtld3d_core::depth_plane::DepthPlane,
-    /// The temporal upscaling frame state: the frame counter, the jitter, the
-    /// scaled-scene depth and the world snapshot.
+    /// The temporal upscaling frame state: frame counter, jitter, scaled depth, world snapshot.
     ///
     /// Written at `Present` and by the draws and clears `device/temporal.rs` records.
     temporal: mtld3d_core::temporal::TemporalFrameState,
@@ -1195,7 +1194,7 @@ impl DeviceInner {
         self.target_scale(width, height, is_target).0
     }
 
-    /// The scale a target created at `width`x`height` rasterizes at, and whether it is a temporal scene target.
+    /// The scale a target created at `width`x`height` rasterizes at, and whether it is the scene's.
     ///
     /// Under scene-only temporal upscaling a target is a scene target when it
     /// is the back buffer's size or the scene camera's extent (the camera

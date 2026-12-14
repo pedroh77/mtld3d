@@ -95,8 +95,7 @@ const REPLACE_FACE: StencilFaceState = StencilFaceState {
     pass_op: OP_REPLACE,
 };
 
-/// The reactive mask's face: keeps what is stored, and writes the reference
-/// where a fragment lands.
+/// The reactive mask's face: keeps what is stored, and writes the reference where a fragment lands.
 const MASK_FACE: StencilFaceState = StencilFaceState {
     func: CMP_ALWAYS,
     fail_op: OP_KEEP,

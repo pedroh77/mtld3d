@@ -129,7 +129,7 @@ impl DepthTexture {
     }
 }
 
-/// The grid a plane shares with the colour target: the extent D3D9 reports and the scale it is rasterized at.
+/// The grid a plane shares with the colour target: the extent D3D9 reports, and the scale.
 ///
 /// A plane serving an unscaled render target 0 over a scaled surface is
 /// unscaled at the surface's reported size. A twin serving a scaled render
@@ -144,7 +144,7 @@ pub struct PlaneGrid {
 }
 
 impl PlaneGrid {
-    /// An unscaled grid of `logical_size`: the plane of a surface scaled apart from render target 0.
+    /// An unscaled grid of `logical_size`: the plane of a surface scaled apart from RT0.
     #[must_use]
     pub const fn unscaled(logical_size: (u32, u32)) -> Self {
         Self {
@@ -172,8 +172,9 @@ pub struct DepthSurface {
     pub format: PixelFormat,
     /// What the surface is rasterized at, for binding it again when the span closes.
     pub scale: RenderScale,
-    /// The grid the plane serving this surface is at: the surface's own for a plane of the mixed
-    /// shape, render target 0's for a twin.
+    /// The grid the plane serving this surface is at.
+    ///
+    /// The surface's own for a plane of the mixed shape, render target 0's for a twin.
     pub plane_grid: PlaneGrid,
 }
 
@@ -220,8 +221,8 @@ impl DepthSurface {
 pub struct DepthPlane {
     /// The planes held: slot 0 is the newest, slot 1 the one replaced first.
     planes: [Option<Plane>; PLANE_SLOTS],
-    /// Whether a plane stands in for the bound depth surface, or the mismatched
-    /// depth surface was detached for a non-depth pass.
+    /// Whether a plane stands in for the bound depth surface, or it was detached.
+    ///
     state: SpanState,
     /// The key of a plane that was refused, not asked for again.
     refused: Option<PlaneKey>,
@@ -232,18 +233,20 @@ pub struct DepthPlane {
 enum SpanState {
     /// Neither a plane nor a detach is active; the bound depth surface is attached.
     None,
-    /// A mixed pass that neither reads nor writes depth or stencil detached the
-    /// mismatched depth surface (`DepthBinding::None`) so Metal does not clip
-    /// the pass to a smaller depth attachment. Holds the surface to rebind when
-    /// the pairing ends.
+    /// A mixed pass that reads and writes no depth or stencil detached the mismatched surface.
+    ///
+    /// It is detached (`DepthBinding::None`) so Metal does not clip the pass to
+    /// a smaller depth attachment. Holds the surface to rebind when the pairing
+    /// ends.
     Detached(DepthSurface),
-    /// A plane stands in for the surface; closing carries the plane back and
-    /// rebinds the surface.
+    /// A plane stands in for the surface; closing carries the plane back and rebinds the surface.
     Open(DepthSurface),
 }
 
-/// How many planes a device keeps: a mixed pass's and one twin's, so a scaled pass and a
-/// full-size pass alternating over one depth surface do not allocate per switch.
+/// How many planes a device keeps: a mixed pass's and one twin's.
+///
+/// So a scaled pass and a full-size pass alternating over one depth surface do
+/// not allocate per switch.
 const PLANE_SLOTS: usize = 2;
 
 impl DepthPlane {
@@ -438,7 +441,9 @@ impl DepthPlane {
         Some((transfer, surface))
     }
 
-    /// Forget an open span or detached state without carrying the plane back, for a frame that is dropped whole.
+    /// Forget an open span or detached state without carrying the plane back.
+    ///
+    /// For a frame that is dropped whole.
     ///
     /// The frame's bindings are reasserted after it, so the targets'
     /// classification goes with the span.
@@ -479,8 +484,10 @@ enum Targets {
     Unknown,
     /// No plane serves the pair: both on one grid, or a pairing no plane can serve.
     Unserved,
-    /// A pairing a plane serves: an unscaled render target 0 over a scaled surface, or a
-    /// scaled render target 0 over a surface at another scale (a twin).
+    /// A pairing a plane serves.
+    ///
+    /// An unscaled render target 0 over a scaled surface, or a scaled render
+    /// target 0 over a surface at another scale (a twin).
     Mixed {
         /// Whether that surface has a stencil plane.
         has_stencil: bool,

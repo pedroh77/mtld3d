@@ -280,23 +280,22 @@ fn finish_attach(
             backing,
         },
     );
-    let min_present_duration = configure_metal_layer(
-        att.view() as *mut c_void,
-        att.layer() as *mut c_void,
-        device_handle.raw(),
-        request.width,
-        request.height,
-        &screen_pixels,
-        &request.pacing,
-        hint.panel_max_hz,
-        LayerColorConfig {
+    let min_present_duration = configure_metal_layer(LayerConfigRequest {
+        view: att.view() as *mut c_void,
+        layer: att.layer() as *mut c_void,
+        device_handle: device_handle.raw(),
+        size: (request.width, request.height),
+        screen: &screen_pixels,
+        pacing: &request.pacing,
+        panel_max_hz: hint.panel_max_hz,
+        color: LayerColorConfig {
             mode,
             color_space: request.color_space,
             native_colorspace: hint.native_colorspace,
             screen_name: hint.screen_name,
             screen_profile_name: hint.screen_profile_name,
         },
-    );
+    });
     att.set_min_present_duration(min_present_duration);
     att.set_display_rate(micro_hz(hint.display_hz));
     att.set_clock_rate(request.clock_micro_hz);
@@ -1292,23 +1291,42 @@ fn view_screen_name(view: &objc2_app_kit::NSView, mtm: MainThreadMarker) -> Opti
     Some(screen.localizedName().to_string())
 }
 
+/// Everything a freshly attached layer is configured from.
+struct LayerConfigRequest<'a> {
+    /// The host's view, which the layer under it was created for.
+    view: *mut c_void,
+    /// The host's `CAMetalLayer`.
+    layer: *mut c_void,
+    /// The `MTLDevice`, as a previously retained handle.
+    device_handle: u64,
+    /// The drawable size the attach asked for.
+    size: (u32, u32),
+    /// The panel and frame pixels the drawable is capped to.
+    screen: &'a ScreenPixels,
+    /// What the guest's presentation asks of the present clock.
+    pacing: &'a PresentPacing,
+    /// The refresh ceiling of the panel under the window.
+    panel_max_hz: f64,
+    /// The colour-space and label configuration.
+    color: LayerColorConfig,
+}
+
 /// Configure a freshly attached layer on the main thread; returns the present throttle.
 ///
 /// The throttle is [`min_present_duration`] of the panel under the window
 /// and the guest's pacing, in seconds; the caller stores it on the
 /// attachment record for the present site to consult.
-#[allow(clippy::too_many_arguments)]
-fn configure_metal_layer(
-    view: *mut c_void,
-    layer: *mut c_void,
-    device_handle: u64,
-    width: u32,
-    height: u32,
-    screen: &ScreenPixels,
-    pacing: &PresentPacing,
-    panel_max_hz: f64,
-    color: LayerColorConfig,
-) -> f64 {
+fn configure_metal_layer(request: LayerConfigRequest<'_>) -> f64 {
+    let LayerConfigRequest {
+        view,
+        layer,
+        device_handle,
+        size: (width, height),
+        screen,
+        pacing,
+        panel_max_hz,
+        color,
+    } = request;
     // Hop to AppKit's main thread for the entire CALayer configuration
     // block. `wantsExtendedDynamicRangeContent`, `colorspace`, and
     // `pixelFormat` must land in a CATransaction commit observable by
@@ -1418,10 +1436,11 @@ fn configure_metal_layer_inner(
     drop(device);
 }
 
-/// Present one black initial frame synchronously on the main thread when the native
-/// window is visible, so injected Metal overlay hooks (e.g. Steam's `CMetalRenderer`)
-/// initialize their window bounds on the main thread against the final panel-capped
-/// drawable size instead of racing off-thread on the presenter thread.
+/// Present one black initial frame on the main thread when the native window is visible.
+///
+/// Injected Metal overlay hooks (e.g. Steam's `CMetalRenderer`) then initialize
+/// their window bounds on the main thread against the final panel-capped drawable
+/// size instead of racing off-thread on the presenter thread.
 #[cfg(native_d3d)]
 fn prime_native_layer_on_main(
     view: *mut c_void,

@@ -17,7 +17,7 @@ use mtld3d_core::{
     shared_texture::{RECORD_LEN, RecordReadError, ShareCreateError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::identity;
+use mtld3d_shared::{ffi_boundary::ValueIn, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -177,8 +177,8 @@ pub extern "system" fn set_scene_color_capture_enabled(enabled: i32) {
 pub unsafe extern "system" fn set_temporal_config(
     cfg: *const mtld3d_core::temporal::Mtld3dTemporalConfig,
 ) {
-    // SAFETY: the caller's contract: null or a live config.
-    let cfg = unsafe { cfg.as_ref() }.copied();
+    // SAFETY: the caller's contract: null or a live config for the call frame.
+    let cfg = unsafe { ValueIn::<mtld3d_core::temporal::Mtld3dTemporalConfig>::read_opt(cfg.cast()) };
     mtld3d_core::temporal::set_temporal_config(cfg);
 }
 

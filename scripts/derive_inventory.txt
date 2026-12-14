@@ -85,6 +85,12 @@ unix/unix/src/metal/presenter.rs PresentTemporalInfo Clone,Copy,Debug,Default
 unix/unix/src/metal/presenter.rs PresenterFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/presenter.rs SceneHookInfo Clone,Copy,Debug,Default
 unix/unix/src/metal/submission.rs RetirementCounter Clone,Copy
+unix/unix/src/metal/temporal.rs MotionCamUniforms Clone,Copy
+unix/unix/src/metal/temporal.rs MotionInputs Clone,Copy
+unix/unix/src/metal/temporal.rs MotionMatUniforms Clone,Copy
+unix/unix/src/metal/temporal.rs SpatialScalerKey Clone,Copy,PartialEq,Eq
+unix/unix/src/metal/temporal.rs TemporalScalerKey Clone,Copy,PartialEq,Eq
+unix/unix/src/metal/temporal.rs TextureKey Clone,Copy,PartialEq,Eq
 unix/unix/src/metal/upscale.rs ScalerKey Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/upscale.rs ScratchKey Clone,Copy,PartialEq,Eq,Hash
 windows/core/src/async_compile.rs ClearPlanes Clone,Copy,Debug,Default,PartialEq,Eq
@@ -101,6 +107,8 @@ windows/core/src/convert.rs FfVsLayout Clone,Copy,Default
 windows/core/src/convert.rs FfVsLayoutFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/convert.rs InputSemantic Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/cursor/refresh.rs CursorRequest Clone
+windows/core/src/depth_plane.rs PlaneGrid Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/depth_plane.rs PlaneKey Clone,Copy,PartialEq,Eq
 windows/core/src/depth_stencil_state.rs DepthStencilKey Clone,Copy,PartialEq,Eq,Hash,Debug
 windows/core/src/depth_stencil_state.rs DepthStencilSnapshot Clone,Copy,Debug
 windows/core/src/depth_stencil_state.rs StencilFaceDescription Clone,Copy,Debug,PartialEq,Eq
@@ -224,6 +232,16 @@ windows/core/src/shader_key.rs CachedKind Clone,Copy,Debug,PartialEq,Eq,Hash
 windows/core/src/staging_coverage.rs CoverageState Debug,Clone,Copy,PartialEq,Eq
 windows/core/src/stretch_rect.rs RejectReason Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/stretch_rect.rs StretchRegion Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/temporal.rs Mtld3dSceneCamera Clone,Copy,Debug,Default
+windows/core/src/temporal.rs Mtld3dTemporalConfig Clone,Copy,Debug
+windows/core/src/temporal.rs ReactiveInputs Clone,Copy,Debug,Default,PartialEq,Eq
+windows/core/src/temporal.rs TemporalDraw Clone,Copy,Debug
+windows/core/src/temporal.rs TemporalFlags Clone,Copy,Debug,Default,PartialEq,Eq
+windows/core/src/temporal.rs TemporalFrameState Clone,Debug
+windows/core/src/temporal.rs TemporalUpscaleParams Clone,Copy,Debug,PartialEq
+windows/core/src/temporal.rs TemporalUpscaleScene Clone,Copy,Debug,PartialEq
+windows/core/src/temporal.rs UpscaleFlags Clone,Copy,Debug,Default,PartialEq,Eq
+windows/core/src/temporal.rs WorldDepthTexture Clone,Copy,Debug
 windows/core/src/texture_flags.rs TextureFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/texture_staging.rs LockAction Debug,Clone,Copy,PartialEq,Eq
 windows/core/src/texture_staging.rs MipShape Debug,Clone,Copy,PartialEq,Eq
@@ -240,6 +258,8 @@ windows/d3d9/src/device.rs SceneColorTrackerFlags Clone,Copy,Debug,Default,Parti
 windows/d3d9/src/device.rs SnapshotDirty Clone,Copy,Debug,PartialEq,Eq
 windows/d3d9/src/device.rs TextureCreateArgs Clone,Copy
 windows/d3d9/src/device/cursor.rs CursorFlags Clone,Copy,Debug,Default,PartialEq,Eq
+windows/d3d9/src/device/temporal.rs DepthIdentity Clone,Copy
+windows/d3d9/src/device/temporal.rs TemporalUpscaleOutput Clone,Copy,Debug
 windows/d3d9/src/direct3d9.rs DisplayModeInfo Clone,Copy
 windows/d3d9/src/pixel_shader.rs PsUsage Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/platform/native.rs SurfaceDc Clone,Copy

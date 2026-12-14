@@ -1,7 +1,8 @@
 //! The heap against a counting `reserve`.
 //!
-//! The source is set once per process, and the runner gives each test a
-//! process of its own, so every test sets the source it needs.
+//! The source is set once per process, so every test that sets one re-execs
+//! itself into a child of its own ([`in_fresh_process`]) and starts from a
+//! process no other test has touched.
 
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -20,6 +21,32 @@ const MIN_RESERVE: usize = 16 << 20;
 
 /// The page size `d3d9`'s page boxes align to.
 const PAGE: usize = 16 << 10;
+
+/// Set in the child [`in_fresh_process`] re-execs, which then runs the test body.
+const FRESH_PROCESS_ENV: &str = "MTLD3D_LOCK_MEMORY_FRESH_PROCESS";
+
+/// Whether the calling test should run its body, re-execing it when it should not.
+///
+/// The source is set once per process, and libtest runs a binary's tests as
+/// threads of one process, so a source one test sets is what every later test
+/// sees. A test that needs a pristine process calls this first and returns when
+/// it is `false`: the parent re-execs this binary for the one test named and
+/// asserts the child passed, and only the child, which finds
+/// [`FRESH_PROCESS_ENV`] set, goes on to run the body.
+fn in_fresh_process(test: &str) -> bool {
+    if std::env::var_os(FRESH_PROCESS_ENV).is_some() {
+        return true;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args(["--exact", test, "--nocapture"])
+        .env(FRESH_PROCESS_ENV, "1")
+        .output()
+        .expect("re-exec the test binary");
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}: {report}", out.status);
+    false
+}
 
 /// One `reserve` call: its arguments, its thread and the base it answered.
 struct Call {
@@ -110,6 +137,11 @@ fn free((p, layout): (*mut u8, Layout)) {
 
 #[test]
 fn every_reserve_is_a_power_of_two_of_16_mib_or_more_on_the_allocating_thread() {
+    if !in_fresh_process(
+        "heap::tests::every_reserve_is_a_power_of_two_of_16_mib_or_more_on_the_allocating_thread",
+    ) {
+        return;
+    }
     let recorder = Recorder::leak(false);
     assert!(recorder.install(), "the first source is taken");
     assert!(seal(), "sealing reports the source");
@@ -161,6 +193,9 @@ fn every_reserve_is_a_power_of_two_of_16_mib_or_more_on_the_allocating_thread() 
 
 #[test]
 fn freed_lock_memory_is_reused_without_a_new_reserve() {
+    if !in_fresh_process("heap::tests::freed_lock_memory_is_reused_without_a_new_reserve") {
+        return;
+    }
     let recorder = Recorder::leak(false);
     assert!(recorder.install(), "the first source is taken");
 
@@ -187,6 +222,9 @@ fn freed_lock_memory_is_reused_without_a_new_reserve() {
 
 #[test]
 fn a_refused_reserve_fails_the_allocation() {
+    if !in_fresh_process("heap::tests::a_refused_reserve_fails_the_allocation") {
+        return;
+    }
     let recorder = Recorder::leak(true);
     assert!(recorder.install(), "the first source is taken");
     assert!(alloc(PAGE).0.is_null(), "no address space, no allocation");
@@ -195,6 +233,9 @@ fn a_refused_reserve_fails_the_allocation() {
 
 #[test]
 fn the_source_is_set_once() {
+    if !in_fresh_process("heap::tests::the_source_is_set_once") {
+        return;
+    }
     assert!(!has_source(), "no source yet");
     assert!(Recorder::leak(false).install(), "the first source is taken");
     assert!(has_source(), "a source");
@@ -203,6 +244,9 @@ fn the_source_is_set_once() {
 
 #[test]
 fn sealing_refuses_a_later_source() {
+    if !in_fresh_process("heap::tests::sealing_refuses_a_later_source") {
+        return;
+    }
     assert!(!seal(), "no source to report");
     let recorder = Recorder::leak(false);
     assert!(!recorder.install(), "a source after the seal is refused");

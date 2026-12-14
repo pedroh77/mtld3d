@@ -1,6 +1,4 @@
-//! Temporal upscaling on the device side: per-draw jitter and LOD bias, the reactive mask,
-//! the world-depth snapshot a first-person clear takes, and the mid-frame upscale trigger
-//! when the unscaled back buffer samples a scaled scene texture.
+//! Temporal upscaling on the device side: jitter, reactive mask, and the upscale trigger.
 //!
 //! `mtld3d_core::temporal` holds the frame state and the decisions. This file reads the bound
 //! targets, which only the API thread knows, and records the ops that carry the decisions to the
@@ -35,8 +33,9 @@ use super::{
 };
 use crate::{texture::Direct3DTexture9, unix_call::unix_call};
 
-/// Device-owned full-resolution output texture written by `TemporalUpscaleScene` and
-/// sampled by back-buffer composite draws in place of the scaled scene texture.
+/// Device-owned full-resolution output texture written by `TemporalUpscaleScene`.
+///
+/// Back-buffer composite draws sample it in place of the scaled scene texture.
 #[derive(Clone, Copy, Debug)]
 pub struct TemporalUpscaleOutput {
     texture_id: TextureId,
@@ -64,7 +63,7 @@ struct ScaledDepth {
 }
 
 impl DeviceInner {
-    /// Bring the encoder's temporal settings and the reactive mask up to date for the draw being recorded.
+    /// Bring the encoder's temporal settings and the reactive mask up to date for this draw.
     ///
     /// The settings are the viewport jitter and the LOD bias of the draw. They are sent only when
     /// they differ from what the encoder holds, so a run of draws with the same targets costs one
@@ -319,9 +318,13 @@ impl DeviceInner {
             flags.insert(UpscaleFlags::FP_DEPTH_IS_TEX_ID);
         }
 
-        #[allow(clippy::cast_possible_truncation)]
+        // allow: accepted per-site exception 4 (docs/CONVENTIONS.md §Warning
+        // suppressions). f64 -> f32 has no `TryFrom`, and the structural
+        // alternative (IEEE-754 bit manipulation) yields identical bits for no
+        // precision gain; the MSL kernel takes these arrays as f32.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         let reproj_matrix = params.reproj_matrix().map(|v| v as f32);
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         let cam_params = params.cam_params().map(|v| v as f32);
         let (jitter_x, jitter_y) = params.jitter();
         let (raw_jit_x, raw_jit_y) = self.temporal.jitter();
@@ -456,7 +459,9 @@ impl DeviceInner {
         )
     }
 
-    /// Whether a clear with `flags` also zeroes the scaled scene's stencil, so no reactive bit survives it.
+    /// Whether a clear with `flags` also zeroes the scaled scene's stencil.
+    ///
+    /// No reactive bit survives such a clear.
     #[must_use]
     pub fn reactive_clears_stencil(&self, flags: u32) -> bool {
         let mut inputs = self.reactive_inputs(self.scaled_bound_depth().is_some());
@@ -533,8 +538,8 @@ impl DeviceInner {
 
     /// The world-depth texture for a scene of this extent and format, reused when it matches.
     ///
-    /// A texture of another size or format is retired and replaced. `None` when it cannot be created,
-    /// in which case the first-person clear is not captured.
+    /// A texture of another size or format is retired and replaced. `None` when it
+    /// cannot be created, in which case the first-person clear is not captured.
     fn world_depth_texture(
         &mut self,
         size: (u32, u32),

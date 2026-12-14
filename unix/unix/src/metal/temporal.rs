@@ -1,5 +1,4 @@
-//! Mid-frame `MetalFX` temporal upscaling, depth-reprojected motion vectors,
-//! reactive-mask stencil dilation, and optional scene-only `FidelityFX` CAS.
+//! Mid-frame `MetalFX` temporal upscaling and scene-only `FidelityFX` CAS.
 //!
 //! Runs between render passes on the frame's `MTLCommandBuffer` after the
 //! scaled 3D scene has finished rendering and before the back buffer draws
@@ -23,7 +22,10 @@ use objc2_metal_fx::{
     MTLFXTemporalScalerDescriptor,
 };
 
-use super::{handle::IntoRetained, presenter::PresentTemporal, submission::TemporalUpscaleStep};
+use super::{
+    bounded_cast::u32_to_f32, handle::IntoRetained, presenter::PresentTemporal,
+    submission::TemporalUpscaleStep,
+};
 use crate::LOG_TARGET;
 
 /// MSL compute kernels for temporal motion vectors, reactive-mask dilation, and scene-only CAS.
@@ -618,19 +620,25 @@ impl TemporalUpscalerCache {
                     if encode_motion_compute(
                         cmd_buf,
                         psos,
-                        dep,
-                        &motion_tex,
-                        fp_read,
-                        react_write,
-                        stn_read,
+                        &MotionTextures {
+                            dep,
+                            mv: &motion_tex,
+                            fp: fp_read,
+                            react: react_write,
+                            stn: stn_read,
+                        },
                         step,
-                        flags,
-                        fp_depth.is_some(),
-                        reactive_active,
+                        MotionInputs {
+                            flags,
+                            has_fp: fp_depth.is_some(),
+                            reactive_active,
+                        },
                     ) {
                         let reset = flags.contains(UpscaleFlags::RESET) || recreated;
-                        #[allow(clippy::cast_precision_loss)]
-                        let (iw_f, ih_f) = (iw as f32, ih as f32);
+                        let (iw_f, ih_f) = (
+                            u32_to_f32(u32::try_from(iw).unwrap_or(u32::MAX)),
+                            u32_to_f32(u32::try_from(ih).unwrap_or(u32::MAX)),
+                        );
                         // SAFETY: all textures match the cached scaler descriptor and no encoder
                         // is open on `cmd_buf`.
                         unsafe {
@@ -860,20 +868,50 @@ fn encode_spatial_fallback(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The textures the motion-vector kernel reads and writes, in binding order.
+struct MotionTextures<'a> {
+    /// The scene depth, as the reprojection's depth source (binding 0).
+    dep: &'a ProtocolObject<dyn MTLTexture>,
+    /// The motion-vector target, also the source of the kernel's extent (binding 1).
+    mv: &'a ProtocolObject<dyn MTLTexture>,
+    /// The first-person depth that replaces `dep` where it holds (binding 2).
+    fp: &'a ProtocolObject<dyn MTLTexture>,
+    /// The reactive mask the kernel writes (binding 3).
+    react: &'a ProtocolObject<dyn MTLTexture>,
+    /// The stencil view the reactive mask reads (binding 4).
+    stn: &'a ProtocolObject<dyn MTLTexture>,
+}
+
+/// What the motion-vector kernel does with its textures this frame.
+#[derive(Clone, Copy)]
+struct MotionInputs {
+    /// The frame's upscale flags; the displacement jitter is divided out of them.
+    flags: UpscaleFlags,
+    /// Whether `MotionTextures::fp` is a real first-person depth, not a stand-in.
+    has_fp: bool,
+    /// Whether the kernel reads the stencil plane into the reactive mask.
+    reactive_active: bool,
+}
+
 fn encode_motion_compute(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     psos: &TemporalPipelines,
-    dep: &ProtocolObject<dyn MTLTexture>,
-    mv: &ProtocolObject<dyn MTLTexture>,
-    fp: &ProtocolObject<dyn MTLTexture>,
-    react: &ProtocolObject<dyn MTLTexture>,
-    stn: &ProtocolObject<dyn MTLTexture>,
+    textures: &MotionTextures<'_>,
     step: &TemporalUpscaleStep,
-    flags: UpscaleFlags,
-    has_fp: bool,
-    reactive_active: bool,
+    inputs: MotionInputs,
 ) -> bool {
+    let MotionTextures {
+        dep,
+        mv,
+        fp,
+        react,
+        stn,
+    } = *textures;
+    let MotionInputs {
+        flags,
+        has_fp,
+        reactive_active,
+    } = inputs;
     let Some(compute) = cmd_buf.computeCommandEncoder() else {
         log::error!(target: LOG_TARGET, "temporal: computeCommandEncoder() returned nil");
         return false;
@@ -882,8 +920,10 @@ fn encode_motion_compute(
 
     let iw = mv.width();
     let ih = mv.height();
-    #[allow(clippy::cast_precision_loss)]
-    let (jit_u, jit_v) = (step.raw_jit_x / iw as f32, step.raw_jit_y / ih as f32);
+    let (jit_u, jit_v) = (
+        step.raw_jit_x / u32_to_f32(u32::try_from(iw).unwrap_or(u32::MAX)),
+        step.raw_jit_y / u32_to_f32(u32::try_from(ih).unwrap_or(u32::MAX)),
+    );
     let rad = i32::try_from(step.reactive_radius).unwrap_or(6);
 
     // SAFETY: all five texture bindings are live, validly formatted textures for the kernel.
