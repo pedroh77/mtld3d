@@ -2680,17 +2680,35 @@ NATIVE_D3D_ENV := env -u MTLD3D_PERF MTLD3D_NATIVE_D3D=1 CARGO_TARGET_DIR=target
 # since a command line wins over `CARGO_TERM_COLOR` and `term.color`.
 NATIVE_D3D_OUT = $(CURDIR)/windows/target/native/$(UNIX_NATIVE_TARGET)/$(PROFILE)
 NATIVE_D3D_BUILD_OUTPUT = $(NATIVE_D3D_OUT)/native-d3d-build.txt
-# The macOS the dylib is built for, read from the cargo configuration that
-# gives it to rustc and handed to the compile and the link alike, so an
-# exported MACOSX_DEPLOYMENT_TARGET, which cargo's `[env]` would leave as it
-# is, changes neither.
+# The macOS the dylib is built for, handed to the compile and the link alike.
+#
+# `MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d` overrides it — given before
+# the command, as that example does, or after it — and the value reaches both
+# rustc and the `cc` link. Cargo's `[env]` would leave an exported
+# `MACOSX_DEPLOYMENT_TARGET` as it is, so the recipe sets the variable itself
+# for the cargo call and `-mmacosx-version-min` below repeats it for the link.
+# Unset or empty, it is read from the configuration that gives the workspace
+# its floor.
+ifeq ($(strip $(MACOSX_DEPLOYMENT_TARGET)),)
 NATIVE_D3D_MACOS = $(shell sed -n 's/^MACOSX_DEPLOYMENT_TARGET = "\(.*\)"$$/\1/p' '$(CURDIR)/windows/.cargo/config.toml')
+else
+NATIVE_D3D_MACOS = $(strip $(MACOSX_DEPLOYMENT_TARGET))
+endif
 # Relative for the production assert gate, whose loop splits a path with spaces.
 NATIVE_D3D_DYLIB_REL = windows/target/native/$(UNIX_NATIVE_TARGET)/$(PROFILE)/libd3d9.dylib
 NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # The symbols `libd3d9.dylib` exports, and the only ones it may: the link
 # exports these and NATIVE_EXPORT_GATE fails a dylib that exports another.
-NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source
+#
+# The four upstream entry points — the two `Direct3DCreate9` factories, the
+# `Direct3DCreate8` frontend and the Lock memory source — plus the ones the
+# MacBeth host calls into: the present, scene and capture hooks, the temporal
+# config and camera provider, and the getters a hook reads its frame through.
+NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source \
+	_mtld3d_set_present_hook _mtld3d_set_scene_hook _mtld3d_set_depth_capture_enabled \
+	_mtld3d_set_scene_color_capture_enabled _mtld3d_set_temporal_config \
+	_mtld3d_set_camera_provider _mtld3d_get_scene_cas_active _mtld3d_get_present_depth \
+	_mtld3d_get_present_scene_color _mtld3d_get_present_temporal_info
 # Writes the `.dSYM` of a staged or bundled dylib; a variable so the
 # Makefile's own tests can stage a file that is no Mach-O image.
 DSYMUTIL := dsymutil

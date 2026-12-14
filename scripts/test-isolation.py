@@ -14,6 +14,22 @@ import unittest
 
 
 MAKEFILE = Path(__file__).resolve().parent.parent / "Makefile"
+
+# The symbols the native `libd3d9.dylib` links and exports: the upstream
+# entry points plus the MacBeth C hooks. Mirrors NATIVE_D3D_EXPORTS in the
+# Makefile, which `native-d3d` hands `-Wl,-exported_symbol` and the gate
+# checks the dylib against.
+NATIVE_EXPORTS = [
+    # The four upstream entry points.
+    "_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8",
+    "_mtld3d_set_lock_memory_source",
+    # The MacBeth C hooks and the getters a hook reads its frame through.
+    "_mtld3d_set_present_hook", "_mtld3d_set_scene_hook",
+    "_mtld3d_set_depth_capture_enabled", "_mtld3d_set_scene_color_capture_enabled",
+    "_mtld3d_set_temporal_config", "_mtld3d_set_camera_provider",
+    "_mtld3d_get_scene_cas_active", "_mtld3d_get_present_depth",
+    "_mtld3d_get_present_scene_color", "_mtld3d_get_present_temporal_info",
+]
 FIELDS = ("WINE_SDK", "WINE_INSTALL_DIR", "WINEPREFIX", "WINE_LOADER", "WINEBUILD",
           "WINE_SERVER", "INSTALL_DIRS", "TEST_PREFIX")
 # The variables of the two-Wine layout, which the Makefile refuses at its top
@@ -610,14 +626,11 @@ class LegTests(FakeWineTestCase):
         stage = self.dry_run(self.arm64, "PROD=1", "stage-tests")
         for output in (bundle, test, stage):
             self.assertIn("--profile production -p d3d9 ", output)
-            # The link exports the three factories and the Lock memory source
-            # alone, and the export gate reads the file it wrote.
+            # The link exports exactly NATIVE_D3D_EXPORTS and no other symbol,
+            # and the export gate reads the file it wrote.
             self.assertIn("--crate-type staticlib", output)
-            self.assertIn("-Wl,-exported_symbol,_Direct3DCreate9 -Wl,-u,_Direct3DCreate9 "
-                          "-Wl,-exported_symbol,_Direct3DCreate9Ex -Wl,-u,_Direct3DCreate9Ex "
-                          "-Wl,-exported_symbol,_Direct3DCreate8 -Wl,-u,_Direct3DCreate8 "
-                          "-Wl,-exported_symbol,_mtld3d_set_lock_memory_source "
-                          "-Wl,-u,_mtld3d_set_lock_memory_source ", output)
+            self.assertIn("".join(f"-Wl,-exported_symbol,{sym} -Wl,-u,{sym} "
+                                  for sym in NATIVE_EXPORTS), output)
             link = output.index(" -dynamiclib ")
             self.assertLess(link, output.index("native-export-gate: "), output)
         # The leg links the file again with the very command the bundle's
@@ -689,8 +702,8 @@ class LegTests(FakeWineTestCase):
         cc = tools / "cc"
         cc.write_text("#!/bin/sh\nexit 0\n")
         dyld_info = tools / "dyld_info"
-        dyld_info.write_text("#!/bin/sh\nprintf '    0x1000  _Direct3DCreate9\\n    0x1100  _Direct3DCreate9Ex\\n"
-                             "    0x1180  _Direct3DCreate8\\n    0x1200  _mtld3d_set_lock_memory_source\\n'\n")
+        dyld_info.write_text("#!/bin/sh\nprintf '%b' \"" + "".join(
+            f"    0x{0x1000 + 0x80 * i:04X}  {sym}\\n" for i, sym in enumerate(NATIVE_EXPORTS)) + "\"\n")
         dsymutil = tools / "dsymutil"
         dsymutil.write_text('#!/bin/sh\n[ "$1" = -o ] || exit 1\n'
                             'mkdir -p "$2/Contents/Resources/DWARF"\n'
@@ -1543,16 +1556,19 @@ esac
         scripts = {
             "cargo": self.FAKE_CARGO,
             "cc": '#!/bin/sh\nprintf "%s\\n" "$*" > "$FAKE_LOG.cc"\n',
-            "dyld_info": "#!/bin/sh\nprintf '    0x1000  _Direct3DCreate9\\n    0x1100  _Direct3DCreate9Ex\\n"
-                         "    0x1180  _Direct3DCreate8\\n    0x1200  _mtld3d_set_lock_memory_source\\n'\n",
+            "dyld_info": "#!/bin/sh\nprintf '%b' \"" + "".join(
+                f"    0x{0x1000 + 0x80 * i:04X}  {sym}\\n" for i, sym in enumerate(NATIVE_EXPORTS)) + "\"\n",
         }
         for name, text in scripts.items():
             (tools / name).write_text(text)
             (tools / name).chmod(0o755)
         self.environment["PATH"] = f"{tools}{os.pathsep}{self.environment['PATH']}"
         self.environment["FAKE_LOG"] = str(self.log)
-        # What a caller's shell or cargo configuration may hold; neither may
-        # reach the build.
+        # What a caller's shell or cargo configuration may hold. The colour is
+        # never obeyed, and a deployment target in the environment is a
+        # request the command line below can override but that is otherwise
+        # honoured (`MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d` sets it
+        # exactly that way).
         self.environment["CARGO_TERM_COLOR"] = "always"
         self.environment["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
         config = (MAKEFILE.parent / "windows/.cargo/config.toml").read_text()
@@ -1564,6 +1580,10 @@ esac
                              f"DYLD_INFO={self.root}/tools/dyld_info", *arguments, "native-d3d", succeeds=succeeds)
 
     def test_a_passing_link_prints_nothing_and_takes_the_note_without_colour(self):
+        # The environment's target is what the build takes when the command
+        # line names no other, which is what makes
+        # `MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d` work.
+        del self.environment["MACOSX_DEPLOYMENT_TARGET"]
         output = self.link("", True)
         self.assertNotIn("Compiling d3d9", output)
         self.assertNotIn("native-static-libs: -lSystem", output)
@@ -1571,6 +1591,13 @@ esac
         self.assertIn(" -lSystem -lc", cc)
         self.assertIn(f"-mmacosx-version-min={self.floor} ", cc)
         self.assertEqual(Path(f"{self.log}.target").read_text().strip(), self.floor)
+
+    def test_an_exported_target_is_honoured_when_no_override_names_one(self):
+        output = self.link("", True)
+        self.assertNotIn("Compiling d3d9", output)
+        cc = Path(f"{self.log}.cc").read_text()
+        self.assertIn("-mmacosx-version-min=11.0 ", cc)
+        self.assertEqual(Path(f"{self.log}.target").read_text().strip(), "11.0")
 
     def test_a_missing_note_fails_showing_the_whole_output(self):
         output = self.link("missing", False)
@@ -1588,6 +1615,20 @@ esac
         output = self.link("fail", False)
         self.assertIn("error: the fake build failed", output)
         self.assertFalse(Path(f"{self.log}.cc").exists())
+
+    def test_a_deployment_target_on_the_command_line_reaches_cargo_and_cc(self):
+        output = self.link("", True, "MACOSX_DEPLOYMENT_TARGET=14.0")
+        self.assertNotIn("Compiling d3d9", output)
+        cc = Path(f"{self.log}.cc").read_text()
+        self.assertIn("-mmacosx-version-min=14.0 ", cc)
+        self.assertEqual(Path(f"{self.log}.target").read_text().strip(), "14.0")
+
+    def test_an_empty_command_line_target_falls_back_to_the_configuration(self):
+        output = self.link("", True, "MACOSX_DEPLOYMENT_TARGET=")
+        self.assertNotIn("Compiling d3d9", output)
+        cc = Path(f"{self.log}.cc").read_text()
+        self.assertIn(f"-mmacosx-version-min={self.floor} ", cc)
+        self.assertEqual(Path(f"{self.log}.target").read_text().strip(), self.floor)
 
     def test_a_deployment_target_on_no_line_or_two_stops_the_build(self):
         for value in ("", "26.0 27.0"):
@@ -1620,9 +1661,13 @@ class NativeExportGateTests(MakeTestCase):
                                succeeds=succeeds)
         return [line for line in output.splitlines() if line.startswith("native-export-gate: ")]
 
-    EXPORTS = ["_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8", "_mtld3d_set_lock_memory_source"]
+    EXPORTS = NATIVE_EXPORTS
 
-    def test_the_four_exports_pass_silently(self):
+    def test_the_four_upstream_exports_alone_do_not_pass(self):
+        upstream = self.EXPORTS[:4]
+        self.assertEqual(len(self.gate(upstream, False)), len(self.EXPORTS) - len(upstream))
+
+    def test_the_declared_exports_pass_silently(self):
         self.assertEqual(self.gate(self.EXPORTS, True), [])
 
     def test_a_fifth_export_fails_naming_it(self):
@@ -1631,8 +1676,9 @@ class NativeExportGateTests(MakeTestCase):
                                  "which is not one of " + " ".join(self.EXPORTS)])
 
     def test_a_missing_export_fails_naming_it(self):
-        lines = self.gate(["_Direct3DCreate9", "_Direct3DCreate8", "_mtld3d_set_lock_memory_source"], False)
-        self.assertEqual(lines, [f"native-export-gate: {self.dylib} does not export _Direct3DCreate9Ex"])
+        missing = self.EXPORTS[:3] + self.EXPORTS[4:]
+        lines = self.gate(missing, False)
+        self.assertEqual(lines, [f"native-export-gate: {self.dylib} does not export {self.EXPORTS[3]}"])
 
     def test_an_unreadable_dylib_fails(self):
         lines = self.gate(None, False)
