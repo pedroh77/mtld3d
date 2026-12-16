@@ -3102,11 +3102,11 @@ fn capture_depth_before_pass(
         return false;
     }
     if pass.depth_load_action == LoadAction::Clear {
-        let is_depth_only_overlay_clear = pass.color_load_action == LoadAction::Load
-            && !pass.color_texture.is_null()
-            && pass.color_texture.raw() == capture.active_color_handle
-            && capture.active_draws > 0;
-        let is_new_scene_clear = pass.color_load_action == LoadAction::Clear;
+        let is_depth_only_overlay_clear = !pass.color_texture.is_null()
+            && pass.color_load_action == LoadAction::Load
+            && (capture.has_snapshot || capture.active_draws > 0);
+        let is_new_scene_clear =
+            !pass.color_texture.is_null() && pass.color_load_action == LoadAction::Clear;
         snapshot_active_run_before_reset(device, cmd_buf, capture);
         if is_depth_only_overlay_clear && capture.has_snapshot {
             capture.world_locked = true;
