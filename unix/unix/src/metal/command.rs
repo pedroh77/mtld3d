@@ -3275,6 +3275,21 @@ const MIN_SCENE_DEPTH_DRAWS: u64 = 64;
 /// Without a HUD boundary to mark the scene's end, only a frame this deep is
 /// the world rather than a loading screen's text drawn onto the back buffer.
 const MIN_FALLBACK_DEPTH_DRAWS: u64 = 128;
+/// Lower draw floor when the submission carries a verified perspective world
+/// camera. Small interiors (such as Vault corridors or rooms when facing a
+/// wall or low furniture) can draw fewer than 64 meshes; gating at 64/128
+/// caused SceneFX/GTAO to pop off and on as frustum culling crossed the line.
+const MIN_CAMERA_SCENE_DEPTH_DRAWS: u64 = 8;
+const MIN_CAMERA_FALLBACK_DEPTH_DRAWS: u64 = 16;
+
+const fn scene_hook_min_draws(has_camera: bool, is_fallback: bool) -> u64 {
+    match (has_camera, is_fallback) {
+        (true, false) => MIN_CAMERA_SCENE_DEPTH_DRAWS,
+        (true, true) => MIN_CAMERA_FALLBACK_DEPTH_DRAWS,
+        (false, false) => MIN_SCENE_DEPTH_DRAWS,
+        (false, true) => MIN_FALLBACK_DEPTH_DRAWS,
+    }
+}
 
 fn scene_hook_depths(capture: &DepthCapture) -> (SceneHookDepths, u64) {
     if capture.has_snapshot {
@@ -3341,15 +3356,11 @@ fn invoke_scene_hook(
     let ((Some(world_depth), fp_depth), world_draws) = scene_hook_depths(capture) else {
         return false;
     };
-    let min_draws = if is_fallback {
-        MIN_FALLBACK_DEPTH_DRAWS
-    } else {
-        MIN_SCENE_DEPTH_DRAWS
-    };
-    if world_draws < min_draws {
+    let has_camera = params.scene_camera.has_camera != 0;
+    if is_fallback && !has_camera {
         return false;
     }
-    if is_fallback && params.scene_camera.has_camera == 0 {
+    if world_draws < scene_hook_min_draws(has_camera, is_fallback) {
         return false;
     }
     let camera = params.scene_camera;

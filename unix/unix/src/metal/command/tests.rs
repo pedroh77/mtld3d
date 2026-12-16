@@ -67,7 +67,8 @@ use super::{
     copy_buffer_to_texture_reject, copy_texture_reject, copy_texture_to_buffer_reject,
     count_draw_commands, encode_upload_cmd_buf, first_pending, geometry_settled,
     install_frame_handler, present_route, publish_idle_upload, readback_completed, retire_finished,
-    scene_hook_depths, snapshot_active_run_before_reset, submit_frame, submit_frame_with,
+    scene_hook_depths, scene_hook_min_draws, snapshot_active_run_before_reset, submit_frame,
+    submit_frame_with,
     wait_for_gpu_retire,
 };
 use crate::metal::{
@@ -3169,4 +3170,12 @@ fn depth_capture_preserves_msaa_fp_snapshot_across_depthless_bloom_and_same_targ
         c_msaa.release_retain();
         c_bloom.release_retain();
     }
+}
+
+#[test]
+fn scene_hook_draw_floor_relaxes_with_verified_camera() {
+    assert_eq!(scene_hook_min_draws(true, false), 8);
+    assert_eq!(scene_hook_min_draws(true, true), 16);
+    assert_eq!(scene_hook_min_draws(false, false), 64);
+    assert_eq!(scene_hook_min_draws(false, true), 128);
 }
