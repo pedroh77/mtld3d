@@ -90,6 +90,11 @@ pub struct DepthCapture {
     pub best_score: u64,
     /// Whether `slots[slot_index]` holds this frame's snapshot.
     pub has_snapshot: bool,
+    /// Set once a depth-only clear over the same colour attachment separates the
+    /// world pass from a subsequent first-person/overlay pass, preventing an
+    /// off-screen FP run with more draws than a close-up world view from
+    /// hijacking `world_depth`.
+    pub world_locked: bool,
     /// Draw commands of the best first-person snapshot taken after the world snapshot.
     pub fp_score: u64,
     /// Whether `fp_slots[slot_index]` holds this frame's first-person depth snapshot.
@@ -111,6 +116,7 @@ impl Default for DepthCapture {
             last_present_size: (0, 0),
             best_score: 0,
             has_snapshot: false,
+            world_locked: false,
             fp_score: 0,
             has_fp_snapshot: false,
             active_depth_handle: 0,
@@ -128,6 +134,7 @@ impl DepthCapture {
     pub const fn reset_frame(&mut self) {
         self.best_score = 0;
         self.has_snapshot = false;
+        self.world_locked = false;
         self.fp_score = 0;
         self.has_fp_snapshot = false;
         self.active_depth_handle = 0;

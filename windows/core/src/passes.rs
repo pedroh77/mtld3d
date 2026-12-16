@@ -941,6 +941,8 @@ pub struct Pass {
     ///
     /// See [`PassDepthFlags`] for the bits.
     depth_flags: PassDepthFlags,
+    /// Number of draws in this pass with depth test and depth write enabled.
+    depth_write_draws: u32,
     /// What the pass's draws did with render target 0.
     ///
     /// See [`PassColorFlags`] for the bits.
@@ -977,6 +979,10 @@ impl Pass {
     #[must_use]
     pub const fn color_texture(&self) -> MetalHandle<MTLTextureKind> {
         self.color_texture
+    }
+    #[must_use]
+    pub const fn depth_write_draws(&self) -> u32 {
+        self.depth_write_draws
     }
     /// The view the render pass binds for colour attachment 0.
     ///
@@ -1123,6 +1129,7 @@ impl Pass {
         // What the draws of either half did to the depth planes.
         self.depth_flags |=
             next.depth_flags & (PassDepthFlags::USED | PassDepthFlags::STENCIL_WRITTEN);
+        self.depth_write_draws = self.depth_write_draws.saturating_add(next.depth_write_draws);
         self.has_counting_visibility |= next.has_counting_visibility;
         // Whether this pass's first draw covers render target 0 stays this
         // pass's own: the joined draws run after it.
@@ -3437,11 +3444,17 @@ impl PassState {
         self.ensure_pass_open();
         let uses_depth =
             attach.contains(PipelineAttachFlags::HAS_DEPTH) && depth_stencil.uses_depth();
+        let writes_depth = attach.contains(PipelineAttachFlags::HAS_DEPTH)
+            && depth_stencil.depth_enable != 0
+            && depth_stencil.depth_write != 0;
         let tests_stencil =
             attach.contains(PipelineAttachFlags::HAS_STENCIL) && depth_stencil.stencil_enable != 0;
         if let Some(pass) = self.passes.last_mut() {
             if uses_depth || tests_stencil {
                 pass.depth_flags.insert(PassDepthFlags::USED);
+            }
+            if writes_depth {
+                pass.depth_write_draws = pass.depth_write_draws.saturating_add(1);
             }
             if draw_writes_stencil(depth_stencil, attach) {
                 pass.depth_flags.insert(PassDepthFlags::STENCIL_WRITTEN);
@@ -3998,6 +4011,7 @@ impl PassState {
             has_counting_visibility: false,
             visibility_buffer: self.visibility_buffer,
             depth_flags: self.pass_depth_flags(),
+            depth_write_draws: 0,
             color_flags: PassColorFlags::empty(),
             color_clear_quad_ranges: Vec::new(),
             extra_color,
@@ -4156,6 +4170,7 @@ impl PassState {
             has_counting_visibility: false,
             visibility_buffer: self.visibility_buffer,
             depth_flags: PassDepthFlags::empty(),
+            depth_write_draws: 0,
             // The quad writes colour, so Rule H must not strip the attachment
             // it renders into.
             color_flags,
@@ -4407,6 +4422,7 @@ impl PassState {
             has_counting_visibility: false,
             visibility_buffer: self.visibility_buffer,
             depth_flags: self.pass_depth_flags(),
+            depth_write_draws: 0,
             color_flags: PassColorFlags::empty(),
             color_clear_quad_ranges: Vec::new(),
             extra_color: core::array::from_fn(|_| PassColorAttachment::NONE),

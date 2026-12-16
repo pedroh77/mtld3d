@@ -1164,7 +1164,7 @@ fn upload_test_pass(texture: &ProtocolObject<dyn MTLTexture>) -> PassDescriptor 
         command_count: 0,
         leading_blits_count: 0,
         pass_flags: PassDescriptor::pack_flags(0, 0, 0),
-        reserved: 0,
+        depth_write_draws: 0,
         extra_color: [ExtraColorDesc::NONE; 3],
     }
 }
@@ -3174,8 +3174,169 @@ fn depth_capture_preserves_msaa_fp_snapshot_across_depthless_bloom_and_same_targ
 
 #[test]
 fn scene_hook_draw_floor_relaxes_with_verified_camera() {
-    assert_eq!(scene_hook_min_draws(true, false), 8);
-    assert_eq!(scene_hook_min_draws(true, true), 16);
+    assert_eq!(scene_hook_min_draws(true, false), 1);
+    assert_eq!(scene_hook_min_draws(true, true), 1);
     assert_eq!(scene_hook_min_draws(false, false), 64);
     assert_eq!(scene_hook_min_draws(false, true), 128);
+}
+
+#[test]
+fn non_depth_writing_pass_does_not_hijack_world_depth() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let queue = device.newCommandQueue().expect("queue");
+    let cmd_buf = queue.commandBuffer().expect("cmd_buf");
+
+    let c_desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            1920,
+            1200,
+            false,
+        )
+    };
+    c_desc.setUsage(MTLTextureUsage::RenderTarget);
+    let color = device.newTextureWithDescriptor(&c_desc).expect("color");
+    let d_desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::Depth32Float,
+            1920,
+            1200,
+            false,
+        )
+    };
+    d_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    let depth = device.newTextureWithDescriptor(&d_desc).expect("depth");
+
+    let c_handle = unsafe {
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(color) as u64)
+    };
+    let d_handle = unsafe {
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(depth) as u64)
+    };
+
+    let world_cmds = vec![dummy_command(CommandType::DrawPrimitives); 30];
+    let overlay_cmds = vec![dummy_command(CommandType::DrawPrimitives); 54];
+
+    let make_dw_pass = |load: LoadAction, cmds: &[Command], dw: u32| -> PassDescriptor {
+        let mut p: PassDescriptor = unsafe { core::mem::zeroed() };
+        p.color_texture = c_handle;
+        p.depth_texture = d_handle;
+        p.depth_load_action = load;
+        p.commands_ptr = cmds.as_ptr() as u64;
+        p.command_count = u32::try_from(cmds.len()).unwrap();
+        p.pass_flags = PassDescriptor::HAS_DEPTH_WRITE_COUNT;
+        p.depth_write_draws = dw;
+        p
+    };
+
+    let mut capture = DepthCapture {
+        last_present_size: (1920, 1200),
+        ..DepthCapture::default()
+    };
+
+    // 1. Real 3D world pass: 30 depth-writing draws.
+    let world_pass = make_dw_pass(LoadAction::Clear, &world_cmds, 30);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &world_pass, &mut capture));
+    capture_depth_after_pass(&world_pass, true, &mut capture);
+
+    // 2. Post-world depth clear + 54 non-depth-writing draws (dw = 0).
+    let overlay_pass = make_dw_pass(LoadAction::Clear, &overlay_cmds, 0);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &overlay_pass, &mut capture));
+    capture_depth_after_pass(&overlay_pass, true, &mut capture);
+
+    // 3. World depth must remain the 30-draw snapshot, NOT the empty 54-draw pass.
+    let ((world, fp), world_draws) = scene_hook_depths(&capture);
+    assert_eq!(world_draws, 30);
+    let world = world.expect("world depth snapshot");
+    assert_ne!(core::ptr::from_ref(&*world) as usize, d_handle.raw() as usize);
+    assert!(fp.is_none());
+
+    unsafe {
+        c_handle.release_retain();
+        d_handle.release_retain();
+    }
+}
+
+#[test]
+fn depth_only_fp_clear_locks_world_even_when_fp_has_more_draws() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let queue = device.newCommandQueue().expect("queue");
+    let cmd_buf = queue.commandBuffer().expect("cmd_buf");
+
+    let c_desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            1920,
+            1200,
+            false,
+        )
+    };
+    c_desc.setUsage(MTLTextureUsage::RenderTarget);
+    let color = device.newTextureWithDescriptor(&c_desc).expect("color");
+    let d_desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::Depth32Float,
+            1920,
+            1200,
+            false,
+        )
+    };
+    d_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    let depth = device.newTextureWithDescriptor(&d_desc).expect("depth");
+
+    let c_handle = unsafe {
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(color) as u64)
+    };
+    let d_handle = unsafe {
+        MetalHandle::<mtld3d_shared::mtl_handle::MTLTextureKind>::new(Retained::into_raw(depth) as u64)
+    };
+
+    let world_cmds = vec![dummy_command(CommandType::DrawPrimitives); 5];
+    let fp_cmds = vec![dummy_command(CommandType::DrawPrimitives); 9];
+
+    let make_pass = |c_load: LoadAction, d_load: LoadAction, cmds: &[Command], dw: u32| -> PassDescriptor {
+        let mut p: PassDescriptor = unsafe { core::mem::zeroed() };
+        p.color_texture = c_handle;
+        p.depth_texture = d_handle;
+        p.color_load_action = c_load;
+        p.depth_load_action = d_load;
+        p.commands_ptr = cmds.as_ptr() as u64;
+        p.command_count = u32::try_from(cmds.len()).unwrap();
+        p.pass_flags = PassDescriptor::HAS_DEPTH_WRITE_COUNT;
+        p.depth_write_draws = dw;
+        p
+    };
+
+    let mut capture = DepthCapture {
+        last_present_size: (1920, 1200),
+        ..DepthCapture::default()
+    };
+
+    // 1. World pass: clears both color and depth, draws 5 depth-writing meshes.
+    let world_pass = make_pass(LoadAction::Clear, LoadAction::Clear, &world_cmds, 5);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &world_pass, &mut capture));
+    capture_depth_after_pass(&world_pass, true, &mut capture);
+
+    // 2. First-person pass on same color target: loads color, clears depth, draws 9 meshes.
+    let fp_pass = make_pass(LoadAction::Load, LoadAction::Clear, &fp_cmds, 9);
+    assert!(capture_depth_before_pass(&device, &cmd_buf, &fp_pass, &mut capture));
+    assert!(capture.world_locked);
+    capture_depth_after_pass(&fp_pass, true, &mut capture);
+
+    // 3. World depth must stay the 5-draw snapshot, and the 9-draw run must be fp_depth.
+    let ((world, fp), world_draws) = scene_hook_depths(&capture);
+    assert_eq!(world_draws, 5);
+    let world = world.expect("world depth snapshot");
+    let fp = fp.expect("fp depth");
+    assert_ne!(core::ptr::from_ref(&*world) as usize, d_handle.raw() as usize);
+    assert_eq!(core::ptr::from_ref(&*fp) as usize, d_handle.raw() as usize);
+
+    unsafe {
+        c_handle.release_retain();
+        d_handle.release_retain();
+    }
 }

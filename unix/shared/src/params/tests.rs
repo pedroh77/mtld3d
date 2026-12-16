@@ -278,7 +278,7 @@ fn pass_with_flags(pass_flags: u32) -> PassDescriptor {
         command_count: 0,
         leading_blits_count: 0,
         pass_flags,
-        reserved: 0,
+        depth_write_draws: 0,
         extra_color: [ExtraColorDesc::NONE; 3],
     }
 }

@@ -2982,6 +2982,21 @@ fn pass_draw_count(pass: &PassDescriptor) -> u64 {
     count_draw_commands(commands)
 }
 
+/// Count draws in `pass` that can write depth.
+///
+/// Uses the encoder-supplied `depth_write_draws` count when present so
+/// post-world passes with `D3DRS_ZWRITEENABLE=FALSE` (which leave a cleared
+/// depth buffer at 1.0) never outscore a real 3D world depth run. Falls back
+/// to [`pass_draw_count`] for synthetic test descriptors that leave
+/// [`PassDescriptor::HAS_DEPTH_WRITE_COUNT`] unset.
+fn pass_depth_draw_count(pass: &PassDescriptor) -> u64 {
+    if pass.has_depth_write_count() {
+        u64::from(pass.depth_write_draws)
+    } else {
+        pass_draw_count(pass)
+    }
+}
+
 /// Snapshot the active depth run before a depth clear or mid-frame flush resets it.
 ///
 /// Preserves the largest run as the world depth snapshot (`slots`) and, once a
@@ -2996,7 +3011,7 @@ fn snapshot_active_run_before_reset(
     if capture.active_draws == 0 || capture.active_depth_handle == 0 {
         return;
     }
-    if capture.active_draws >= capture.best_score {
+    if !capture.world_locked && capture.active_draws >= capture.best_score {
         if snapshot_active_depth(device, cmd_buf, capture) {
             capture.fp_score = 0;
             capture.has_fp_snapshot = false;
@@ -3033,7 +3048,7 @@ fn capture_depth_before_pass(
         // the offscreen sequence begins.
         if capture.has_snapshot
             && capture.active_draws > 0
-            && capture.active_draws < capture.best_score
+            && (capture.world_locked || capture.active_draws < capture.best_score)
             && capture.active_depth_handle != 0
         {
             snapshot_active_run_before_reset(device, cmd_buf, capture);
@@ -3078,7 +3093,7 @@ fn capture_depth_before_pass(
             capture.active_color_handle = 0;
         } else if capture.has_snapshot
             && capture.active_draws > 0
-            && capture.active_draws < capture.best_score
+            && (capture.world_locked || capture.active_draws < capture.best_score)
             && capture.active_depth_handle != 0
         {
             snapshot_active_run_before_reset(device, cmd_buf, capture);
@@ -3087,7 +3102,17 @@ fn capture_depth_before_pass(
         return false;
     }
     if pass.depth_load_action == LoadAction::Clear {
+        let is_depth_only_overlay_clear = pass.color_load_action == LoadAction::Load
+            && !pass.color_texture.is_null()
+            && pass.color_texture.raw() == capture.active_color_handle
+            && capture.active_draws > 0;
+        let is_new_scene_clear = pass.color_load_action == LoadAction::Clear;
         snapshot_active_run_before_reset(device, cmd_buf, capture);
+        if is_depth_only_overlay_clear && capture.has_snapshot {
+            capture.world_locked = true;
+        } else if is_new_scene_clear {
+            capture.world_locked = false;
+        }
         capture.active_draws = 0;
         capture.active_depth_handle = pass.depth_texture.raw();
         capture.active_color_handle = pass.color_texture.raw();
@@ -3119,7 +3144,7 @@ fn capture_depth_after_pass(pass: &PassDescriptor, eligible: bool, capture: &mut
     if !eligible {
         return;
     }
-    let draws = pass_draw_count(pass);
+    let draws = pass_depth_draw_count(pass);
     if pass.depth_texture.raw() == capture.active_depth_handle {
         capture.active_draws += draws;
         if capture.active_color_handle == 0 {
@@ -3199,7 +3224,8 @@ fn settle_depth_capture(
     packet: Option<&mut PresentPacket>,
 ) {
     if let Some(packet) = packet {
-        if capture.active_draws > 0
+        if !capture.world_locked
+            && capture.active_draws > 0
             && capture.active_draws >= capture.best_score
             && capture.active_depth_handle != 0
         {
@@ -3279,8 +3305,8 @@ const MIN_FALLBACK_DEPTH_DRAWS: u64 = 128;
 /// camera. Small interiors (such as Vault corridors or rooms when facing a
 /// wall or low furniture) can draw fewer than 64 meshes; gating at 64/128
 /// caused SceneFX/GTAO to pop off and on as frustum culling crossed the line.
-const MIN_CAMERA_SCENE_DEPTH_DRAWS: u64 = 8;
-const MIN_CAMERA_FALLBACK_DEPTH_DRAWS: u64 = 16;
+const MIN_CAMERA_SCENE_DEPTH_DRAWS: u64 = 1;
+const MIN_CAMERA_FALLBACK_DEPTH_DRAWS: u64 = 1;
 
 const fn scene_hook_min_draws(has_camera: bool, is_fallback: bool) -> u64 {
     match (has_camera, is_fallback) {
@@ -3293,7 +3319,10 @@ const fn scene_hook_min_draws(has_camera: bool, is_fallback: bool) -> u64 {
 
 fn scene_hook_depths(capture: &DepthCapture) -> (SceneHookDepths, u64) {
     if capture.has_snapshot {
-        if capture.active_draws >= capture.best_score && capture.active_depth_handle != 0 {
+        if !capture.world_locked
+            && capture.active_draws >= capture.best_score
+            && capture.active_depth_handle != 0
+        {
             // The run in flight is the better one, so it is the world depth and
             // any earlier snapshot is no separate first-person depth.
             return (
@@ -3357,10 +3386,11 @@ fn invoke_scene_hook(
         return false;
     };
     let has_camera = params.scene_camera.has_camera != 0;
+    let min_draws = scene_hook_min_draws(has_camera, is_fallback);
     if is_fallback && !has_camera {
         return false;
     }
-    if world_draws < scene_hook_min_draws(has_camera, is_fallback) {
+    if world_draws < min_draws {
         return false;
     }
     let camera = params.scene_camera;

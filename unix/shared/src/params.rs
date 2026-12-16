@@ -645,8 +645,9 @@ pub struct PassDescriptor {
     /// 12..15 its mip level and bits 16..19 the depth attachment's mip level.
     /// Ordinary 2D level-zero passes therefore carry 0.
     pub pass_flags: u32, // in
-    /// Keeps the `u32` run even, so `extra_color` needs no implicit padding.
-    pub reserved: u32,
+    /// Number of draws in this pass with depth test and depth write enabled.
+    /// Valid when `pass_flags` carries [`Self::HAS_DEPTH_WRITE_COUNT`]; zero otherwise.
+    pub depth_write_draws: u32, // in
     /// Render targets 1..3 (`colorAttachments[1..=3]`); `texture` null = unbound.
     ///
     /// They share `clear_r..clear_a` with attachment 0 (a D3D9 `Clear` has
@@ -666,6 +667,8 @@ impl PassDescriptor {
     /// the frame's scene colour — everything drawn before the HUD — is copied
     /// out before that pass's draws land.
     pub const SCENE_COLOR_CAPTURE: u32 = 1 << 0;
+    /// `pass_flags` bit indicating [`Self::depth_write_draws`] was populated by the encoder.
+    pub const HAS_DEPTH_WRITE_COUNT: u32 = 1 << 20;
     /// Largest color attachment slice `pass_flags` carries.
     ///
     /// Eleven bits: an upload pass addresses each depth plane of a volume,
@@ -702,6 +705,12 @@ impl PassDescriptor {
     #[must_use]
     pub const fn capture_scene_color(&self) -> bool {
         (self.pass_flags & Self::SCENE_COLOR_CAPTURE) != 0
+    }
+
+    /// Whether [`Self::depth_write_draws`] holds an encoder-counted depth-write draw count.
+    #[must_use]
+    pub const fn has_depth_write_count(&self) -> bool {
+        (self.pass_flags & Self::HAS_DEPTH_WRITE_COUNT) != 0
     }
 
     /// Ask the submit path to snapshot this pass's colour attachment, or not.

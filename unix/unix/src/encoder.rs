@@ -10694,12 +10694,13 @@ fn pass_to_descriptor(
         leading_blits_count: u32::try_from(leading.len())
             .expect("per-pass leading blit count fits u32"),
         pass_flags: PassDescriptor::pack_flags(p.color_slice(), p.color_level(), p.depth_level())
+            | PassDescriptor::HAS_DEPTH_WRITE_COUNT
             | if p.capture_scene_color() {
                 PassDescriptor::SCENE_COLOR_CAPTURE
             } else {
                 0
             },
-        reserved: 0,
+        depth_write_draws: p.depth_write_draws(),
         extra_color: core::array::from_fn(|i| {
             let a = &p.extra_color()[i];
             if !a.is_bound() {
@@ -10784,7 +10785,7 @@ fn trailing_blit_descriptor(trailing_blits: &[BlitCommand]) -> PassDescriptor {
         leading_blits_count: u32::try_from(trailing_blits.len())
             .expect("trailing blit count fits u32"),
         pass_flags: PassDescriptor::pack_flags(0, 0, 0),
-        reserved: 0,
+        depth_write_draws: 0,
         extra_color: [ExtraColorDesc::NONE; 3],
     }
 }
