@@ -33,8 +33,8 @@ use super::{
     handle::ReleaseRetain,
     presenter::{PresentState, Presented},
     shared_texture::SharedTextures,
-    transient::UploadRing,
     temporal::TemporalUpscalerCache,
+    transient::UploadRing,
     upscale::UpscaleCache,
 };
 
@@ -90,8 +90,9 @@ pub struct DepthCapture {
     pub best_score: u64,
     /// Whether `slots[slot_index]` holds this frame's snapshot.
     pub has_snapshot: bool,
-    /// Set once a depth-only clear over the same colour attachment separates the
-    /// world pass from a subsequent first-person/overlay pass, preventing an
+    /// Locks the world pass at the depth-only clear before a first-person or overlay pass.
+    ///
+    /// When the colour attachment stays the same, this prevents an
     /// off-screen FP run with more draws than a close-up world view from
     /// hijacking `world_depth`.
     pub world_locked: bool,

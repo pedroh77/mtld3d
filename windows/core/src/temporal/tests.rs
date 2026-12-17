@@ -137,7 +137,7 @@ fn halton_jitter_repeats_every_eight_frames_and_covers_eight_offsets() {
 #[test]
 fn mul4_of_identity_is_the_other_operand() {
     let a: [f64; 16] =
-        core::array::from_fn(|i| f64::from(u8::try_from(i).expect("index")) * 0.5 - 3.0);
+        core::array::from_fn(|i| f64::from(u8::try_from(i).expect("index")).mul_add(0.5, -3.0));
     let id: [f64; 16] = core::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
     assert_mat_close(&mul4_f64(&a, &id), &a);
     assert_mat_close(&mul4_f64(&id, &a), &a);
@@ -300,10 +300,13 @@ fn reactive_clear_resets_stencil_when_the_game_leaves_it_alone() {
 
 #[test]
 fn temporal_draw_compares_bit_patterns() {
-    assert!(TemporalDraw::IDLE == TemporalDraw::new((0.0, 0.0), 0.0));
-    assert!(TemporalDraw::new((0.25, -0.25), -0.9) == TemporalDraw::new((0.25, -0.25), -0.9));
-    assert!(TemporalDraw::new((0.25, 0.0), 0.0) != TemporalDraw::IDLE);
-    assert!(TemporalDraw::new((0.0, 0.0), -0.9) != TemporalDraw::IDLE);
+    assert_eq!(TemporalDraw::IDLE, TemporalDraw::new((0.0, 0.0), 0.0));
+    assert_eq!(
+        TemporalDraw::new((0.25, -0.25), -0.9),
+        TemporalDraw::new((0.25, -0.25), -0.9)
+    );
+    assert_ne!(TemporalDraw::new((0.25, 0.0), 0.0), TemporalDraw::IDLE);
+    assert_ne!(TemporalDraw::new((0.0, 0.0), -0.9), TemporalDraw::IDLE);
     let neg_zero = TemporalDraw::new((-0.0, 0.0), 0.0);
     assert!(
         neg_zero != TemporalDraw::IDLE,

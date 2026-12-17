@@ -558,7 +558,7 @@ class LegTests(FakeWineTestCase):
         packed = {}
         stages = set()
         for line in lines:
-            match = re.fullmatch(r"tar -cf \S*/(mtld3d-stage[\w-]*\.tar) -C (\S+) (.+)", line)
+            match = re.fullmatch(r"(?:COPYFILE_DISABLE=1 )?tar -cf \S*/(mtld3d-stage[\w-]*\.tar) -C (\S+) (.+)", line)
             if match:
                 stages.add(match[2])
                 packed[match[1]] = match[3].split()
@@ -684,7 +684,7 @@ class LegTests(FakeWineTestCase):
         # objects again gives the same bytes rather than a new link time in
         # the header.
         for profile in ("PROD=0", "PROD=1"):
-            output = self.dry_run(self.arm64, profile, "windows")
+            output = self.dry_run(self.arm64, "ARM64X_LLD=/fixture/bin/lld-link", profile, "windows")
             links = [line for line in output.splitlines() if re.search(r"lld-link -lldmingw ", line)]
             self.assertEqual(len(links), 5, output)
             for line in links:

@@ -470,7 +470,7 @@ fn reactive_mask_changes_the_snapshot_so_the_cache_keys_it_apart() {
     let plain = DepthStencilSnapshot::inert();
     let mut masked = plain;
     masked.apply_reactive_mask();
-    assert!(plain != masked);
+    assert_ne!(plain, masked);
     let mut again = plain;
     again.apply_reactive_mask();
     assert!(masked == again, "the mask is one fixed state");

@@ -85,7 +85,7 @@ pub struct SubmitDescription {
 ///
 /// `pass_index` is the index of the pass the upscale runs *before*, in the
 /// submitted pass list; `passes.len()` places it after the last pass. The four
-/// textures are opaque 64-bit [`MetalHandle`](mtld3d_shared::MetalHandle)
+/// textures are opaque 64-bit [`MetalHandle`]
 /// values, zero for an absent slot.
 pub struct TemporalUpscaleStep {
     pub pass_index: usize,

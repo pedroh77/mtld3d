@@ -738,15 +738,16 @@ fn a_held_configure_lock_leaves_the_session_alone() {
     let (launch, calls) = launch_restartable(script.exe(), 0);
     let prefix = launch.wineserver.as_ref().expect("named").prefix.clone();
     // The holder is `lockf`, the tool the Makefile's configure holds the
-    // lock with, so the test pins that the two locks see each other. Its
-    // command outlives the restart's one-second budget and ends by itself
-    // soon after, since a kill of `lockf` does not reach it.
+    // lock with, so the test pins that the two locks see each other.
+    // Keep the child alive until the pipe closes. Killing lockf alone would
+    // orphan its child and leak the test runner's output descriptors.
     let ready = prefix.join("lock-held");
     let _ = fs::remove_file(&ready);
     let mut holder = std::process::Command::new("lockf")
         .arg("-k")
         .arg(prefix.join(PREFIX_LOCK_FILE))
-        .args(["/bin/sh", "-c", "touch \"$0\"; exec sleep 4"])
+        .stdin(std::process::Stdio::piped())
+        .args(["/bin/sh", "-c", "touch \"$0\" && { read -r release || :; }"])
         .arg(&ready)
         .spawn()
         .expect("lockf");
@@ -759,8 +760,8 @@ fn a_held_configure_lock_leaves_the_session_alone() {
     let started = Instant::now();
     let note = restart_session(&launch, Duration::from_secs(1));
     let elapsed = started.elapsed();
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder.stdin.take());
+    assert!(holder.wait().expect("wait for lockf").success());
     assert!(
         note.contains("configure lock") && note.contains("was not restarted"),
         "{note}"

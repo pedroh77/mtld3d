@@ -79,9 +79,13 @@ fn a_frame_presents_its_back_buffer_unless_it_names_another_texture() {
     assert_eq!(sealed_present_texture(frame), 0x2000, "the named texture");
 }
 
+fn sealed_camera(view: &FrameView<'_>) -> crate::encoder_data::SceneCameraPayload {
+    view.scene_camera()
+}
+
 #[test]
 fn a_frame_without_a_camera_seals_the_zeroed_payload() {
-    let camera = read_sealed(frame(), |view| view.scene_camera());
+    let camera = read_sealed(frame(), sealed_camera);
     assert_eq!(camera, crate::encoder_data::SceneCameraPayload::NONE);
 }
 
@@ -94,7 +98,7 @@ fn a_frames_world_camera_rides_its_header_for_the_scene_hook() {
     };
     let mut frame = frame();
     frame.scene_camera = kept;
-    assert_eq!(read_sealed(frame, |view| view.scene_camera()), kept);
+    assert_eq!(read_sealed(frame, sealed_camera), kept);
 }
 
 #[test]

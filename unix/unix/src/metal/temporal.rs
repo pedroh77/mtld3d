@@ -289,9 +289,7 @@ static PIPELINES: OnceLock<Option<TemporalPipelines>> = OnceLock::new();
 static TEMPORAL_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
 fn pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Option<&'static TemporalPipelines> {
-    PIPELINES
-        .get_or_init(|| compile_pipelines(device))
-        .as_ref()
+    PIPELINES.get_or_init(|| compile_pipelines(device)).as_ref()
 }
 
 fn compile_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Option<TemporalPipelines> {
@@ -353,28 +351,52 @@ struct TextureKey {
     usage: usize,
 }
 
+/// A retain owned by the per-device cache and used only while its mutex is held.
+struct Cached<T: objc2::Message>(*mut T);
+
+impl<T: objc2::Message> Cached<T> {
+    fn new(resource: Retained<T>) -> Self {
+        Self(Retained::into_raw(resource))
+    }
+
+    fn retained(&self) -> Retained<T> {
+        // SAFETY: the cache owns a non-null retain for the duration of this borrow.
+        unsafe { Retained::retain(self.0) }.expect("cached Metal object is live")
+    }
+}
+
+impl<T: objc2::Message> Drop for Cached<T> {
+    fn drop(&mut self) {
+        // SAFETY: release exactly the retain transferred in new, once, under exclusive access.
+        drop(unsafe { Retained::from_raw(self.0) });
+    }
+}
+
+// SAFETY: Metal textures support cross-thread retains and queue use.
+unsafe impl Send for Cached<ProtocolObject<dyn MTLTexture>> {}
+// SAFETY: the cache serializes temporal scaler configuration and encoding on the device queue.
+unsafe impl Send for Cached<ProtocolObject<dyn MTLFXTemporalScaler>> {}
+// SAFETY: the same queue and cache lock serialize the spatial fallback.
+unsafe impl Send for Cached<ProtocolObject<dyn MTLFXSpatialScaler>> {}
+
 struct CachedTemporalState {
     temporal_scaler: Option<(
         TemporalScalerKey,
-        Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
+        Cached<ProtocolObject<dyn MTLFXTemporalScaler>>,
     )>,
     spatial_scaler: Option<(
         SpatialScalerKey,
-        Retained<ProtocolObject<dyn MTLFXSpatialScaler>>,
+        Cached<ProtocolObject<dyn MTLFXSpatialScaler>>,
     )>,
-    motion_tex: Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
-    reactive_tex: Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
-    cas_tex: Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
-    stencil_view: Option<(u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
-    dummy_stencil: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    dummy_reactive: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    motion_tex: Option<(TextureKey, Cached<ProtocolObject<dyn MTLTexture>>)>,
+    reactive_tex: Option<(TextureKey, Cached<ProtocolObject<dyn MTLTexture>>)>,
+    cas_tex: Option<(TextureKey, Cached<ProtocolObject<dyn MTLTexture>>)>,
+    stencil_view: Option<(u64, Cached<ProtocolObject<dyn MTLTexture>>)>,
+    dummy_stencil: Option<Cached<ProtocolObject<dyn MTLTexture>>>,
+    dummy_reactive: Option<Cached<ProtocolObject<dyn MTLTexture>>>,
     /// The temporal scaler the last encoded frame ran, taken by the submit that presents it.
     last_present: Option<PresentTemporal>,
 }
-
-// SAFETY: Access is serialized by the `Mutex` inside `TemporalUpscalerCache`; Metal textures
-// and scalers are thread-safe to retain/release and encode from one thread at a time.
-unsafe impl Send for CachedTemporalState {}
 
 impl CachedTemporalState {
     const fn new() -> Self {
@@ -493,9 +515,7 @@ impl TemporalUpscalerCache {
             None
         };
 
-        let flags = UpscaleFlags::from_bits_truncate(
-            u8::try_from(step.flags & 0xff).unwrap_or(0),
-        );
+        let flags = UpscaleFlags::from_bits_truncate(u8::try_from(step.flags & 0xff).unwrap_or(0));
         let cas_active = step.cas_sharpness > 0.0 && step.cas_sharpness.is_finite();
         let color_fmt = src_color.pixelFormat();
         let output_fmt = dst_color.pixelFormat();
@@ -525,9 +545,8 @@ impl TemporalUpscalerCache {
             None
         };
         let run_cas = cas_active && cas_target.is_some();
-        let scaler_output: &ProtocolObject<dyn MTLTexture> = cas_target
-            .as_deref()
-            .unwrap_or(dst_color.as_ref());
+        let scaler_output: &ProtocolObject<dyn MTLTexture> =
+            cas_target.as_deref().unwrap_or_else(|| dst_color.as_ref());
 
         let want_temporal = flags.contains(UpscaleFlags::USE_TEMPORAL)
             && world_depth.is_some()
@@ -547,10 +566,12 @@ impl TemporalUpscalerCache {
                 if let Some((cached_handle, view)) = state.stencil_view.as_ref()
                     && *cached_handle == step.world_depth_tex
                 {
-                    Some(view.clone())
+                    Some(view.retained())
                 } else {
                     let created = dep.newTextureViewWithPixelFormat(MTLPixelFormat::X32_Stencil8);
-                    state.stencil_view = created.as_ref().map(|v| (step.world_depth_tex, v.clone()));
+                    state.stencil_view = created
+                        .as_ref()
+                        .map(|v| (step.world_depth_tex, Cached::new(v.clone())));
                     created
                 }
             } else {
@@ -599,8 +620,11 @@ impl TemporalUpscalerCache {
                     None
                 };
 
-                let dummy_reactive =
-                    ensure_dummy_texture(device, &mut state.dummy_reactive, MTLPixelFormat::R8Unorm);
+                let dummy_reactive = ensure_dummy_texture(
+                    device,
+                    &mut state.dummy_reactive,
+                    MTLPixelFormat::R8Unorm,
+                );
                 let dummy_stencil =
                     ensure_dummy_texture(device, &mut state.dummy_stencil, MTLPixelFormat::R8Uint);
 
@@ -609,13 +633,12 @@ impl TemporalUpscalerCache {
                 {
                     let react_write: &ProtocolObject<dyn MTLTexture> = reactive_tex
                         .as_deref()
-                        .unwrap_or(dummy_reactive.as_ref());
+                        .unwrap_or_else(|| dummy_reactive.as_ref());
                     let stn_read: &ProtocolObject<dyn MTLTexture> = stencil_view
                         .as_deref()
-                        .unwrap_or(dummy_stencil.as_ref());
-                    let fp_read: &ProtocolObject<dyn MTLTexture> = fp_depth
-                        .as_deref()
-                        .unwrap_or(dep);
+                        .unwrap_or_else(|| dummy_stencil.as_ref());
+                    let fp_read: &ProtocolObject<dyn MTLTexture> =
+                        fp_depth.as_deref().unwrap_or(dep);
 
                     if encode_motion_compute(
                         cmd_buf,
@@ -635,32 +658,86 @@ impl TemporalUpscalerCache {
                         },
                     ) {
                         let reset = flags.contains(UpscaleFlags::RESET) || recreated;
-                        let (iw_f, ih_f) = (
+                        let (input_width, input_height) = (
                             u32_to_f32(u32::try_from(iw).unwrap_or(u32::MAX)),
                             u32_to_f32(u32::try_from(ih).unwrap_or(u32::MAX)),
                         );
-                        // SAFETY: all textures match the cached scaler descriptor and no encoder
-                        // is open on `cmd_buf`.
+
+                        // SAFETY: This frame holds the matching texture until Metal has encoded its use.
                         unsafe {
                             scaler.setColorTexture(Some(src_color.as_ref()));
+                        }
+                        // SAFETY: This frame holds the matching texture until Metal has encoded its use.
+                        unsafe {
                             scaler.setDepthTexture(Some(dep));
+                        }
+                        // SAFETY: This frame holds the matching texture until Metal has encoded its use.
+                        unsafe {
                             scaler.setMotionTexture(Some(motion_tex.as_ref()));
+                        }
+                        // SAFETY: This frame holds the matching texture until Metal has encoded its use.
+                        unsafe {
                             scaler.setOutputTexture(Some(scaler_output));
+                        }
+                        // SAFETY: This frame holds the matching texture until Metal has encoded its use.
+                        unsafe {
                             scaler.setReactiveMaskTexture(reactive_tex.as_deref());
+                        }
+                        // SAFETY: The extent comes from a nonempty texture on this device.
+                        unsafe {
                             scaler.setInputContentWidth(iw);
+                        }
+                        // SAFETY: The extent comes from a nonempty texture on this device.
+                        unsafe {
                             scaler.setInputContentHeight(ih);
+                        }
+                        // SAFETY: The scaler is exclusively configured for this frame before encoding.
+                        unsafe {
                             scaler.setJitterOffsetX(step.jitter_x);
+                        }
+                        // SAFETY: The scaler is exclusively configured for this frame before encoding.
+                        unsafe {
                             scaler.setJitterOffsetY(step.jitter_y);
-                            scaler.setMotionVectorScaleX(step.mv_sign * iw_f);
-                            scaler.setMotionVectorScaleY(step.mv_sign * ih_f);
+                        }
+                        // SAFETY: The scaler is exclusively configured for this frame before encoding.
+                        unsafe {
+                            scaler.setMotionVectorScaleX(step.mv_sign * input_width);
+                        }
+                        // SAFETY: The scaler is exclusively configured for this frame before encoding.
+                        unsafe {
+                            scaler.setMotionVectorScaleY(step.mv_sign * input_height);
+                        }
+                        // SAFETY: The scaler is exclusively configured for this frame before encoding.
+                        unsafe {
                             scaler.setDepthReversed(false);
+                        }
+                        // SAFETY: The scaler is exclusively configured for this frame before encoding.
+                        unsafe {
                             scaler.setReset(reset);
+                        }
+                        // SAFETY: All inputs match the descriptor and the command buffer has no open encoder.
+                        unsafe {
                             scaler.encodeToCommandBuffer(cmd_buf);
-                            // Clear references so cached scaler does not retain frame textures.
+                        }
+                        // Clear references so cached scaler does not retain frame textures.
+                        // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+                        unsafe {
                             scaler.setColorTexture(None);
+                        }
+                        // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+                        unsafe {
                             scaler.setDepthTexture(None);
+                        }
+                        // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+                        unsafe {
                             scaler.setMotionTexture(None);
+                        }
+                        // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+                        unsafe {
                             scaler.setOutputTexture(None);
+                        }
+                        // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+                        unsafe {
                             scaler.setReactiveMaskTexture(None);
                         }
                         upscaled = true;
@@ -698,10 +775,14 @@ impl TemporalUpscalerCache {
             }
         }
 
-        if run_cas
-            && let (Some(cas_in), Some(psos)) = (cas_target.as_deref(), pipelines(device))
-        {
-            encode_cas_compute(cmd_buf, &psos.scene_cas, cas_in, &dst_color, step.cas_sharpness);
+        if run_cas && let (Some(cas_in), Some(psos)) = (cas_target.as_deref(), pipelines(device)) {
+            encode_cas_compute(
+                cmd_buf,
+                &psos.scene_cas,
+                cas_in,
+                &dst_color,
+                step.cas_sharpness,
+            );
         }
 
         true
@@ -710,7 +791,7 @@ impl TemporalUpscalerCache {
 
 fn ensure_private_texture(
     device: &ProtocolObject<dyn MTLDevice>,
-    slot: &mut Option<(TextureKey, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    slot: &mut Option<(TextureKey, Cached<ProtocolObject<dyn MTLTexture>>)>,
     w: usize,
     h: usize,
     fmt: MTLPixelFormat,
@@ -726,7 +807,7 @@ fn ensure_private_texture(
     if let Some((k, tex)) = slot.as_ref()
         && *k == key
     {
-        return Some(tex.clone());
+        return Some(tex.retained());
     }
     // SAFETY: positive texture dimensions for a 2D private texture descriptor.
     let desc = unsafe {
@@ -738,17 +819,17 @@ fn ensure_private_texture(
     desc.setUsage(usage);
     let tex = device.newTextureWithDescriptor(&desc)?;
     tex.setLabel(Some(&NSString::from_str(label)));
-    *slot = Some((key, tex.clone()));
+    *slot = Some((key, Cached::new(tex.clone())));
     Some(tex)
 }
 
 fn ensure_dummy_texture(
     device: &ProtocolObject<dyn MTLDevice>,
-    slot: &mut Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    slot: &mut Option<Cached<ProtocolObject<dyn MTLTexture>>>,
     fmt: MTLPixelFormat,
 ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
     if let Some(tex) = slot.as_ref() {
-        return Some(tex.clone());
+        return Some(tex.retained());
     }
     // SAFETY: 1x1 private texture for unbound optional compute texture slots.
     let desc = unsafe {
@@ -760,7 +841,7 @@ fn ensure_dummy_texture(
     desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
     let tex = device.newTextureWithDescriptor(&desc)?;
     tex.setLabel(Some(&NSString::from_str("mtld3d-temporal-dummy")));
-    *slot = Some(tex.clone());
+    *slot = Some(Cached::new(tex.clone()));
     Some(tex)
 }
 
@@ -768,33 +849,66 @@ fn ensure_temporal_scaler(
     device: &ProtocolObject<dyn MTLDevice>,
     slot: &mut Option<(
         TemporalScalerKey,
-        Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
+        Cached<ProtocolObject<dyn MTLFXTemporalScaler>>,
     )>,
     key: TemporalScalerKey,
 ) -> Option<(Retained<ProtocolObject<dyn MTLFXTemporalScaler>>, bool)> {
     if let Some((k, scaler)) = slot.as_ref()
         && *k == key
     {
-        return Some((scaler.clone(), false));
+        return Some((scaler.retained(), false));
     }
     // SAFETY: creating and configuring an MTLFXTemporalScalerDescriptor on a supported device.
-    let scaler = unsafe {
-        let desc = MTLFXTemporalScalerDescriptor::new();
+
+    let desc = unsafe { MTLFXTemporalScalerDescriptor::new() };
+    // SAFETY: This pixel format matches the corresponding Metal texture binding.
+    unsafe {
         desc.setColorTextureFormat(MTLPixelFormat(key.color_fmt));
+    }
+    // SAFETY: This pixel format matches the corresponding Metal texture binding.
+    unsafe {
         desc.setDepthTextureFormat(MTLPixelFormat(key.depth_fmt));
+    }
+    // SAFETY: This pixel format matches the corresponding Metal texture binding.
+    unsafe {
         desc.setMotionTextureFormat(MTLPixelFormat::RG16Float);
+    }
+    // SAFETY: This pixel format matches the corresponding Metal texture binding.
+    unsafe {
         desc.setOutputTextureFormat(MTLPixelFormat(key.output_fmt));
+    }
+    // SAFETY: The extent comes from a nonempty texture on this device.
+    unsafe {
         desc.setInputWidth(key.iw);
+    }
+    // SAFETY: The extent comes from a nonempty texture on this device.
+    unsafe {
         desc.setInputHeight(key.ih);
+    }
+    // SAFETY: The extent comes from a nonempty texture on this device.
+    unsafe {
         desc.setOutputWidth(key.ow);
+    }
+    // SAFETY: The extent comes from a nonempty texture on this device.
+    unsafe {
         desc.setOutputHeight(key.oh);
+    }
+    // SAFETY: This setting is supported by the selected scaler descriptor.
+    unsafe {
         desc.setAutoExposureEnabled(false);
+    }
+    // SAFETY: This setting is supported by the selected scaler descriptor.
+    unsafe {
         desc.setReactiveMaskTextureEnabled(key.reactive);
-        if key.reactive {
+    }
+    if key.reactive {
+        // SAFETY: This pixel format matches the corresponding Metal texture binding.
+        unsafe {
             desc.setReactiveMaskTextureFormat(MTLPixelFormat::R8Unorm);
         }
-        desc.newTemporalScalerWithDevice(device)
-    }?;
+    }
+    // SAFETY: the device supports the complete temporal descriptor.
+    let scaler = unsafe { desc.newTemporalScalerWithDevice(device) }?;
     log::info!(
         target: LOG_TARGET,
         "temporal: created MTLFXTemporalScaler {}x{} -> {}x{} (reactive={})",
@@ -804,7 +918,7 @@ fn ensure_temporal_scaler(
         key.oh,
         key.reactive
     );
-    *slot = Some((key, scaler.clone()));
+    *slot = Some((key, Cached::new(scaler.clone())));
     Some((scaler, true))
 }
 
@@ -813,7 +927,7 @@ fn encode_spatial_fallback(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     slot: &mut Option<(
         SpatialScalerKey,
-        Retained<ProtocolObject<dyn MTLFXSpatialScaler>>,
+        Cached<ProtocolObject<dyn MTLFXSpatialScaler>>,
     )>,
     src: &ProtocolObject<dyn MTLTexture>,
     dst: &ProtocolObject<dyn MTLTexture>,
@@ -838,31 +952,64 @@ fn encode_spatial_fallback(
     let scaler = if let Some((k, s)) = slot.as_ref()
         && *k == key
     {
-        s.clone()
+        s.retained()
     } else {
         // SAFETY: configuring MTLFXSpatialScalerDescriptor with validated sizes and formats.
-        let Some(created) = (unsafe {
-            let desc = MTLFXSpatialScalerDescriptor::new();
+
+        let desc = unsafe { MTLFXSpatialScalerDescriptor::new() };
+        // SAFETY: The extent comes from a nonempty texture on this device.
+        unsafe {
             desc.setInputWidth(iw);
+        }
+        // SAFETY: The extent comes from a nonempty texture on this device.
+        unsafe {
             desc.setInputHeight(ih);
+        }
+        // SAFETY: The extent comes from a nonempty texture on this device.
+        unsafe {
             desc.setOutputWidth(ow);
+        }
+        // SAFETY: The extent comes from a nonempty texture on this device.
+        unsafe {
             desc.setOutputHeight(oh);
+        }
+        // SAFETY: This pixel format matches the corresponding Metal texture binding.
+        unsafe {
             desc.setColorTextureFormat(MTLPixelFormat(key.color_fmt));
+        }
+        // SAFETY: This pixel format matches the corresponding Metal texture binding.
+        unsafe {
             desc.setOutputTextureFormat(MTLPixelFormat(key.output_fmt));
+        }
+        // SAFETY: This setting is supported by the selected scaler descriptor.
+        unsafe {
             desc.setColorProcessingMode(MTLFXSpatialScalerColorProcessingMode::Perceptual);
-            desc.newSpatialScalerWithDevice(device)
-        }) else {
+        }
+        // SAFETY: both formats and dimensions were taken from this device's textures.
+        let Some(created) = (unsafe { desc.newSpatialScalerWithDevice(device) }) else {
             return false;
         };
-        *slot = Some((key, created.clone()));
+        *slot = Some((key, Cached::new(created.clone())));
         created
     };
-    // SAFETY: no encoder is open on `cmd_buf`; both textures match the spatial descriptor.
+    // SAFETY: This frame holds the matching texture until Metal has encoded its use.
     unsafe {
         scaler.setColorTexture(Some(src));
+    }
+    // SAFETY: This frame holds the matching texture until Metal has encoded its use.
+    unsafe {
         scaler.setOutputTexture(Some(dst));
+    }
+    // SAFETY: All inputs match the descriptor and the command buffer has no open encoder.
+    unsafe {
         scaler.encodeToCommandBuffer(cmd_buf);
+    }
+    // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+    unsafe {
         scaler.setColorTexture(None);
+    }
+    // SAFETY: Clear the cached binding after encoding while the scaler is still locked.
+    unsafe {
         scaler.setOutputTexture(None);
     }
     true
@@ -926,13 +1073,11 @@ fn encode_motion_compute(
     );
     let rad = i32::try_from(step.reactive_radius).unwrap_or(6);
 
-    // SAFETY: all five texture bindings are live, validly formatted textures for the kernel.
-    unsafe {
-        compute.setTexture_atIndex(Some(dep), 0);
-        compute.setTexture_atIndex(Some(mv), 1);
-        compute.setTexture_atIndex(Some(fp), 2);
-        compute.setTexture_atIndex(Some(react), 3);
-        compute.setTexture_atIndex(Some(stn), 4);
+    for (index, texture) in [dep, mv, fp, react, stn].into_iter().enumerate() {
+        // SAFETY: live textures in the kernel's binding order, including dummy optional inputs.
+        unsafe {
+            compute.setTexture_atIndex(Some(texture), index);
+        }
     }
 
     if flags.contains(UpscaleFlags::USE_CAM_MOTION) {
@@ -1020,7 +1165,13 @@ fn encode_cas_compute(
     // SAFETY: `src` has ShaderRead and `dst` has ShaderWrite with matching dimensions.
     unsafe {
         compute.setTexture_atIndex(Some(src), 0);
+    }
+    // SAFETY: the matching output texture supports shader writes at index 1.
+    unsafe {
         compute.setTexture_atIndex(Some(dst), 1);
+    }
+    // SAFETY: setBytes copies exactly one live float into buffer 0 before returning.
+    unsafe {
         compute.setBytes_length_atIndex(
             core::ptr::NonNull::from(&sharpness).cast(),
             core::mem::size_of_val(&sharpness),

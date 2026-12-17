@@ -646,6 +646,7 @@ pub struct PassDescriptor {
     /// Ordinary 2D level-zero passes therefore carry 0.
     pub pass_flags: u32, // in
     /// Number of draws in this pass with depth test and depth write enabled.
+    ///
     /// Valid when `pass_flags` carries [`Self::HAS_DEPTH_WRITE_COUNT`]; zero otherwise.
     pub depth_write_draws: u32, // in
     /// Render targets 1..3 (`colorAttachments[1..=3]`); `texture` null = unbound.

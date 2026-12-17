@@ -1,6 +1,6 @@
-//! Host-tunable settings and scene-camera plumbing for temporal upscaling (MetalFX Temporal).
+//! Host-tunable settings and scene-camera plumbing for temporal upscaling (`MetalFX` Temporal).
 //!
-//! The host (MacBeth) pushes a [`Mtld3dTemporalConfig`] and registers a
+//! The host (`MacBeth`) pushes a [`Mtld3dTemporalConfig`] and registers a
 //! [`Mtld3dCameraProviderFn`] that reports the game's scene camera per frame.
 //! Everything here is plain data behind a mutex or atomics: no COM, no Metal.
 //!
@@ -55,7 +55,7 @@ impl Mtld3dTemporalConfig {
 /// Scene-only means that only the targets sized to the back buffer, or to the
 /// scene camera's extent, are rasterized at the scale; the back buffer stays
 /// native. It is on when `cfg` is enabled, its scale is a percentage below 100
-/// and MetalFX is available to upscale. Anything else leaves the device as it
+/// and `MetalFX` is available to upscale. Anything else leaves the device as it
 /// was without temporal upscaling.
 #[must_use]
 pub fn scene_only_scale(
@@ -248,7 +248,7 @@ pub fn halton(index: u64, base: u32) -> f32 {
     while i > 0 {
         f /= scale;
         let digit = u16::try_from(i % radix).expect("a digit is below the base");
-        r += f * f32::from(digit);
+        r = f.mul_add(f32::from(digit), r);
         i /= radix;
     }
     r
@@ -301,7 +301,7 @@ pub fn inverse4_f64(m: &[f64; 16]) -> Option<[f64; 16]> {
             }
         }
         // `!(x >= eps)` also rejects a NaN pivot.
-        if !(a[pivot][c].abs() >= 1e-30) {
+        if a[pivot][c].is_nan() || a[pivot][c].abs() < 1e-30 {
             return None;
         }
         a.swap(pivot, c);
@@ -314,7 +314,7 @@ pub fn inverse4_f64(m: &[f64; 16]) -> Option<[f64; 16]> {
             if r != c {
                 let factor = line[c];
                 for (v, p) in line.iter_mut().zip(pivot_row) {
-                    *v -= factor * p;
+                    *v = factor.mul_add(-p, *v);
                 }
             }
         }
@@ -333,12 +333,12 @@ pub fn inverse4_f64(m: &[f64; 16]) -> Option<[f64; 16]> {
 #[must_use]
 pub fn matrix_camera_cut(reproj: &[f64; 16]) -> bool {
     let depth = 0.9999;
-    let w = reproj[15] + reproj[14] * depth;
+    let w = reproj[14].mul_add(depth, reproj[15]);
     if w.abs() < 1e-9 {
         return true;
     }
-    let x = (reproj[3] + reproj[2] * depth) / w;
-    let y = (reproj[7] + reproj[6] * depth) / w;
+    let x = (reproj[2].mul_add(depth, reproj[3])) / w;
+    let y = (reproj[6].mul_add(depth, reproj[7])) / w;
     x.abs() > 0.5 || y.abs() > 0.5
 }
 
@@ -922,8 +922,8 @@ impl TemporalFrameState {
     /// temporal frame the result is the spatial parameters and the history is
     /// dropped. A frame is reset when there is no history, when frames were
     /// skipped, when the matrix does not invert, or when the camera cut: moved
-    /// more than [`CAMERA_CUT_DISTANCE`] or turned past the
-    /// [`CAMERA_CUT_MIN_DOT`] cosine.
+    /// more than `CAMERA_CUT_DISTANCE` or turned past the
+    /// `CAMERA_CUT_MIN_DOT` cosine.
     pub fn build_temporal_upscale_params(
         &mut self,
         cfg: &Mtld3dTemporalConfig,
@@ -965,7 +965,7 @@ impl TemporalFrameState {
             let dy = cam.pos[1] - self.prev_pos[1];
             let dz = cam.pos[2] - self.prev_pos[2];
             let dot: f32 = (0..3).map(|i| cam.cam[i] * self.prev_cam[i]).sum();
-            if dx * dx + dy * dy + dz * dz > CAMERA_CUT_DISTANCE * CAMERA_CUT_DISTANCE
+            if dz.mul_add(dz, dy.mul_add(dy, dx * dx)) > CAMERA_CUT_DISTANCE * CAMERA_CUT_DISTANCE
                 || dot < CAMERA_CUT_MIN_DOT
             {
                 reset = true;

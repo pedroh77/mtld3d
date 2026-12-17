@@ -3060,17 +3060,16 @@ fn capture_depth_before_pass(
         return false;
     };
     let depth_level = pass.depth_level();
-    let mut width = u32::try_from((depth.width() >> depth_level).max(1))
-        .expect("a texture width fits u32");
-    let mut height = u32::try_from((depth.height() >> depth_level).max(1))
-        .expect("a texture height fits u32");
+    let mut width =
+        u32::try_from((depth.width() >> depth_level).max(1)).expect("a texture width fits u32");
+    let mut height =
+        u32::try_from((depth.height() >> depth_level).max(1)).expect("a texture height fits u32");
     if !pass.color_texture.is_null()
         && let Some(color) = pass.color_texture.into_retained()
     {
         let color_level = pass.color_level();
         width = width.min(
-            u32::try_from((color.width() >> color_level).max(1))
-                .expect("a texture width fits u32"),
+            u32::try_from((color.width() >> color_level).max(1)).expect("a texture width fits u32"),
         );
         height = height.min(
             u32::try_from((color.height() >> color_level).max(1))
@@ -3301,8 +3300,9 @@ const MIN_SCENE_DEPTH_DRAWS: u64 = 64;
 /// Without a HUD boundary to mark the scene's end, only a frame this deep is
 /// the world rather than a loading screen's text drawn onto the back buffer.
 const MIN_FALLBACK_DEPTH_DRAWS: u64 = 128;
-/// Lower draw floor when the submission carries a verified perspective world
-/// camera. Small interiors (such as Vault corridors or rooms when facing a
+/// Lower draw floor with a verified perspective world camera.
+///
+/// Small interiors (such as Vault corridors or rooms when facing a
 /// wall or low furniture) can draw fewer than 64 meshes; gating at 64/128
 /// caused SceneFX/GTAO to pop off and on as frustum culling crossed the line.
 const MIN_CAMERA_SCENE_DEPTH_DRAWS: u64 = 1;
@@ -3361,9 +3361,9 @@ fn retained_depth(handle: u64) -> Option<Retained<ProtocolObject<dyn MTLTexture>
 
 /// Call the host's pre-HUD scene hook on this frame, `true` when it ran.
 ///
-/// Passes the live pre-HUD colour attachment (1x or MSAA 2x/4x/8x — the hook resolves/writes with a
-/// matching rasterSampleCount so HUD draws that follow land cleanly on top without ever being
-/// blurred or graded). The camera comes from the submission, never from guest memory, so this is
+/// Passes the live pre-HUD colour attachment (1x or MSAA 2x/4x/8x). The hook uses a matching
+/// `rasterSampleCount` so later HUD draws stay sharp and ungraded.
+/// The camera comes from the submission, never from guest memory, so this is
 /// safe on the submit thread. Returns `false`, calling nothing, when the frame has no scene colour
 /// or no qualifying 3D depth run to describe.
 fn invoke_scene_hook(

@@ -1430,7 +1430,7 @@ bundle: all
 	         $(BUNDLE_STAGE)/wine/$(UNIX_WINEDIR_arm64)/mtld3d.so ; do \
 		LC_ALL=C grep -a -q -F "$(BUILD_ID)" $$f || { echo "bundle: $$f is not stamped $(BUILD_ID); it was built at another commit, rebuild it" >&2; exit 1; } ; \
 	done
-	tar -cJf $(BUNDLE_OUT) -C $(BUNDLE_STAGE) wine native prefix-markers mtld3d.conf INSTALL.md LICENSE
+	COPYFILE_DISABLE=1 tar -cJf $(BUNDLE_OUT) -C $(BUNDLE_STAGE) wine native prefix-markers mtld3d.conf INSTALL.md LICENSE
 	# The symbols for exactly these binaries, as a second archive. Laid out by
 	# arch alone, with no wine/native split: debug info has no install route, and
 	# the two d3d9.dll flavors are one binary with one `.pdb`.
@@ -1444,7 +1444,7 @@ bundle: all
 	cp -c $(OUT_arm64x)/d3d9.pdb           $(DEBUG_STAGE)/aarch64-windows/
 	cp -c $(OUT_arm64x)/mtld3d.pdb         $(DEBUG_STAGE)/aarch64-windows/
 	$(call clone_tree,$(OUT_unix_arm64)/mtld3d.so.dSYM,$(DEBUG_STAGE)/$(UNIX_WINEDIR_arm64)/mtld3d.so.dSYM)
-	tar -cJf $(DEBUG_OUT) -C $(DEBUG_STAGE) BUILD i386-windows aarch64-windows $(UNIX_WINEDIR_arm64)
+	COPYFILE_DISABLE=1 tar -cJf $(DEBUG_OUT) -C $(DEBUG_STAGE) BUILD i386-windows aarch64-windows $(UNIX_WINEDIR_arm64)
 
 # The test hand-off (see STAGE above). Each tar is a plain one, since the
 # artifact store drops execute bits and the `.dSYM` directories otherwise.
@@ -1466,7 +1466,7 @@ stage-build: all
 	cp -c unix/target/$(UNIX_TARGET_arm64)/$(PROFILE)/mtld3d-e2e $(STAGE_DIR)/e2e/arm64/
 	cd unix && cargo +$(RUST_STABLE) build --profile $(PROFILE) -p mtld3d-conformance --target $(UNIX_TARGET_arm64)
 	cp -c unix/target/$(UNIX_TARGET_arm64)/$(PROFILE)/mtld3d-conformance $(STAGE_DIR)/conformance/arm64/
-	tar -cf $(STAGE_BUILD_OUT) -C $(STAGE_DIR) $(STAGE_BUILD_DIRS)
+	COPYFILE_DISABLE=1 tar -cf $(STAGE_BUILD_OUT) -C $(STAGE_DIR) $(STAGE_BUILD_DIRS)
 
 # `stage-tests` holds the e2e test binaries per PE arch, built in the order
 # i686, x86_64, aarch64; a failed build stages no arch after it. The x86_64
@@ -1489,11 +1489,11 @@ stage-tests: native-d3d
 	$(call E2E_EXES_ASSIGN,$(call E2E_EXES,$(PE_arm64))); cp -c $$exes $(STAGE_DIR)/tests/aarch64/
 	$(call NATIVE_E2E_INTO,$(STAGE_DIR)/native-d3d)
 	$(DSYMUTIL) '$(STAGE_DIR)/native-d3d/libd3d9.dylib'
-	tar -cf $(STAGE_TESTS_OUT) -C $(STAGE_DIR) $(STAGE_TESTS_DIRS)
+	COPYFILE_DISABLE=1 tar -cf $(STAGE_TESTS_OUT) -C $(STAGE_DIR) $(STAGE_TESTS_DIRS)
 
 # Both halves, and the whole stage in one tar (see STAGE above).
 stage: stage-build stage-tests
-	tar -cf $(STAGE_OUT) -C $(STAGE_DIR) $(STAGE_BUILD_DIRS) $(STAGE_TESTS_DIRS)
+	COPYFILE_DISABLE=1 tar -cf $(STAGE_OUT) -C $(STAGE_DIR) $(STAGE_BUILD_DIRS) $(STAGE_TESTS_DIRS)
 
 # E2E test environment overrides (the global exports above target the game):
 #   - shaderCache.enable=false  — the on-disk cache would serve stale MSL across
@@ -1562,7 +1562,8 @@ MTLD3D_TEST_ENV_NATIVE := MTLD3D_CONFIG='$(MTLD3D_CONF_TEST_NATIVE)'
 # runs after it; one that fails ends the session itself with `wineserver -k`,
 # which kills a server that does not exit within about ten seconds.
 #
-# Bounded by WINE_REG_ADD_TIMEOUT seconds. Past it the call prints what `reg`
+# Round up the whole-second clock so a launch just before a tick still gets
+# the full WINE_REG_ADD_TIMEOUT interval. Past it the call prints what `reg`
 # said so far, lists and samples the Wine processes still running
 # (WINE_SESSION_REPORT), kills `reg` and fails. The state is polled through ps
 # rather than `kill -0`, which reports a child that has exited but is not yet
@@ -1571,7 +1572,7 @@ MTLD3D_TEST_ENV_NATIVE := MTLD3D_CONFIG='$(MTLD3D_CONF_TEST_NATIVE)'
 define WINE_REG_ADD
 log=$$(mktemp "$${TMPDIR:-/tmp}/mtld3d-reg-add.XXXXXX") || exit 1; \
 $(WINE_LOADER) reg add $(1) </dev/null >"$$log" 2>&1 & pid=$$!; timed_out=; \
-deadline=$$(($$(date +%s) + $(WINE_REG_ADD_TIMEOUT))); \
+deadline=$$(($$(date +%s) + $(WINE_REG_ADD_TIMEOUT) + 1)); \
 while :; do \
 	case "$$(ps -o stat= -p $$pid 2>/dev/null)" in ''|Z*) break ;; esac; \
 	[ "$$(date +%s)" -lt $$deadline ] || { \
@@ -2809,10 +2810,10 @@ bundle-native-d3d: native-d3d
 	LC_ALL=C grep -a -q -F "$(BUILD_ID)" '$(NATIVE_D3D_BUNDLE_STAGE)/libd3d9.dylib' || { echo "bundle-native-d3d: libd3d9.dylib is not stamped $(BUILD_ID); it was built at another commit, rebuild it" >&2; exit 1; }
 	cp -c '$(CURDIR)/NATIVE.md' '$(NATIVE_D3D_BUNDLE_STAGE)/README.md'
 	cp -c '$(CURDIR)/mtld3d.conf' '$(CURDIR)/LICENSE' '$(NATIVE_D3D_BUNDLE_STAGE)/'
-	tar -cJf '$(NATIVE_D3D_BUNDLE_OUT)' -C '$(NATIVE_D3D_BUNDLE_STAGE)' libd3d9.dylib README.md mtld3d.conf LICENSE
+	COPYFILE_DISABLE=1 tar -cJf '$(NATIVE_D3D_BUNDLE_OUT)' -C '$(NATIVE_D3D_BUNDLE_STAGE)' libd3d9.dylib README.md mtld3d.conf LICENSE
 	$(DSYMUTIL) -o '$(NATIVE_D3D_DEBUG_STAGE)/libd3d9.dylib.dSYM' '$(NATIVE_D3D_BUNDLE_STAGE)/libd3d9.dylib'
 	echo $(BUILD_ID) > '$(NATIVE_D3D_DEBUG_STAGE)/BUILD'
-	tar -cJf '$(NATIVE_D3D_DEBUG_OUT)' -C '$(NATIVE_D3D_DEBUG_STAGE)' libd3d9.dylib.dSYM BUILD
+	COPYFILE_DISABLE=1 tar -cJf '$(NATIVE_D3D_DEBUG_OUT)' -C '$(NATIVE_D3D_DEBUG_STAGE)' libd3d9.dylib.dSYM BUILD
 
 # The conventions clippy can't express: doc-comment shape, the Clone/Copy derive
 # inventory, and the handful of patterns that are banned or confined to a known
