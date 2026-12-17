@@ -113,6 +113,7 @@ pub enum DepthTexture {
 
 impl DepthTexture {
     /// The transfer end that names this texture.
+    #[must_use]
     pub fn end(&self) -> StretchKind {
         match self {
             Self::Surface(handle) => StretchKind::DepthStencil(*handle),
@@ -121,6 +122,7 @@ impl DepthTexture {
     }
 
     /// The Metal level a transfer reads or writes: 0 for a surface, the level's for a texture.
+    #[must_use]
     pub const fn metal_level(&self) -> u32 {
         match self {
             Self::Surface(_) => 0,
@@ -222,7 +224,6 @@ pub struct DepthPlane {
     /// The planes held: slot 0 is the newest, slot 1 the one replaced first.
     planes: [Option<Plane>; PLANE_SLOTS],
     /// Whether a plane stands in for the bound depth surface, or it was detached.
-    ///
     state: SpanState,
     /// The key of a plane that was refused, not asked for again.
     refused: Option<PlaneKey>,
@@ -309,7 +310,7 @@ impl DepthPlane {
     }
 
     /// Remember that a plane for `surface` was refused, until a plane is installed or taken.
-    pub fn note_refused(&mut self, surface: &DepthSurface) {
+    pub const fn note_refused(&mut self, surface: &DepthSurface) {
         self.refused = Some(PlaneKey::of(surface));
     }
 
@@ -329,7 +330,7 @@ impl DepthPlane {
     ///
     /// Returns `true` on the `None → Detached` transition, `false` when already
     /// detached or while a span is open.
-    pub fn detach(&mut self, surface: DepthSurface) -> bool {
+    pub const fn detach(&mut self, surface: DepthSurface) -> bool {
         if !matches!(self.state, SpanState::None) {
             return false;
         }
@@ -401,11 +402,13 @@ impl DepthPlane {
             source: surface.texture.end(),
             source_level: surface.texture.metal_level(),
             source_size: surface.texture_size,
+            source_logical_size: surface.logical_size,
             source_format: surface.format,
             source_samples: 1,
             destination: StretchKind::DepthStencil(plane),
             destination_level: 0,
             destination_size: surface.plane_grid.texture_size(),
+            destination_logical_size: surface.plane_grid.logical_size,
             destination_format: surface.format,
         };
         self.state = SpanState::Open(surface);
@@ -431,11 +434,13 @@ impl DepthPlane {
             source: StretchKind::DepthStencil(plane),
             source_level: 0,
             source_size: surface.plane_grid.texture_size(),
+            source_logical_size: surface.plane_grid.logical_size,
             source_format: surface.format,
             source_samples: 1,
             destination: surface.texture.end(),
             destination_level: surface.texture.metal_level(),
             destination_size: surface.texture_size,
+            destination_logical_size: surface.logical_size,
             destination_format: surface.format,
         };
         Some((transfer, surface))
@@ -447,7 +452,7 @@ impl DepthPlane {
     ///
     /// The frame's bindings are reasserted after it, so the targets'
     /// classification goes with the span.
-    pub fn abandon_span(&mut self) {
+    pub const fn abandon_span(&mut self) {
         self.state = SpanState::None;
         self.targets = Targets::Unknown;
     }

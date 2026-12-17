@@ -435,7 +435,7 @@ impl ResampleFixture {
             input_stencil: None,
             output_depth: &self.output_depth,
             output_stencil: Some(&self.output_stencil),
-            sizes: [8, 4, 4, 2, 0, 0, 64, 256],
+            sizes: [8, 4, 4, 2, 0, 0, 64, 256, 8, 4, 4, 2],
             grid: MTLSize {
                 width: 1,
                 height: 1,

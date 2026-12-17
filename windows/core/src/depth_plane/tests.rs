@@ -208,8 +208,10 @@ fn a_span_carries_the_surface_into_the_plane_and_back() {
     assert_eq!(end_handle(&into.source), 0x10);
     assert_eq!((into.source_level, into.destination_level), (0, 0));
     assert_eq!(into.source_size, (480, 360));
+    assert_eq!(into.source_logical_size, (640, 480));
     assert_eq!(end_handle(&into.destination), 0x20);
     assert_eq!(into.destination_size, (640, 480));
+    assert_eq!(into.destination_logical_size, (640, 480));
     assert_eq!(into.source_samples, 1);
     assert!(planes.open(surface(format)).is_none(), "one span at a time");
 
@@ -217,9 +219,11 @@ fn a_span_carries_the_surface_into_the_plane_and_back() {
     assert!(!planes.span_open());
     assert_eq!(end_handle(&back.source), 0x20);
     assert_eq!(back.source_size, (640, 480));
+    assert_eq!(back.source_logical_size, (640, 480));
     assert_eq!(end_handle(&back.destination), 0x10);
     assert_eq!((back.source_level, back.destination_level), (0, 0));
     assert_eq!(back.destination_size, (480, 360));
+    assert_eq!(back.destination_logical_size, (640, 480));
     assert_eq!(back.destination_format, format);
     assert!(!rebind.is_sampleable());
     let DepthBinding::Eager(rebound, extent, scale) = rebind.binding() else {
@@ -251,16 +255,20 @@ fn a_span_over_a_depth_texture_level_names_the_texture_and_its_level() {
     assert_eq!(end_texture(&into.source), id);
     assert_eq!(into.source_level, 1);
     assert_eq!(into.source_size, (240, 180), "the Metal level's extent");
+    assert_eq!(into.source_logical_size, (320, 240));
     assert_eq!(end_handle(&into.destination), 0x20);
     assert_eq!(into.destination_level, 0);
     assert_eq!(into.destination_size, (320, 240));
+    assert_eq!(into.destination_logical_size, (320, 240));
 
     let (back, rebind) = planes.close().expect("the open span");
     assert_eq!(end_handle(&back.source), 0x20);
     assert_eq!(back.source_level, 0);
+    assert_eq!(back.source_logical_size, (320, 240));
     assert_eq!(end_texture(&back.destination), id);
     assert_eq!(back.destination_level, 1);
     assert_eq!(back.destination_size, (240, 180));
+    assert_eq!(back.destination_logical_size, (320, 240));
     assert!(rebind.is_sampleable());
     let DepthBinding::Lazy(texture, level, scale) = rebind.binding() else {
         panic!("a texture level binds again through its texture's info");
@@ -366,20 +374,50 @@ fn a_twin_takes_the_render_target_grid_on_both_transfers() {
     planes.replace_plane(handle(0x20), &twin);
     let into = planes.open(twin).expect("a twin of the target's grid");
     assert_eq!(into.source_size, (640, 480));
+    assert_eq!(into.source_logical_size, (640, 480));
     assert_eq!(end_handle(&into.destination), 0x20);
     assert_eq!(into.destination_size, (480, 360), "the target's texture");
+    assert_eq!(into.destination_logical_size, (640, 480));
     assert_eq!(into.destination_format, format);
     let (back, rebind) = planes.close().expect("the open span");
     assert_eq!(back.source_size, (480, 360));
+    assert_eq!(back.source_logical_size, (640, 480));
     assert_eq!(
         back.destination_size,
         (640, 480),
         "the surface's own texture"
     );
+    assert_eq!(back.destination_logical_size, (640, 480));
     let DepthBinding::Eager(_, extent, scale) = rebind.binding() else {
         panic!("a standalone surface binds by its handle");
     };
     assert_eq!((extent, scale), ((640, 480), RenderScale::IDENTITY));
+}
+
+#[test]
+fn a_twin_keeps_its_own_logical_extent_apart_from_the_surface() {
+    // A 640x480 scaled target over an 800x600 unscaled depth surface: the
+    // twin covers the target's 640x480 logical extent, while the surface
+    // covers 800x600. Both transfers carry those extents so only the overlap
+    // is paired, rather than stretching one texture over the other.
+    let format = PixelFormat::Depth32FloatStencil8;
+    let mut surface = unscaled_surface((800, 600), format);
+    surface.plane_grid = PlaneGrid {
+        logical_size: (640, 480),
+        scale: THREE_QUARTERS,
+    };
+    let mut planes = DepthPlane::new();
+    planes.replace_plane(handle(0x20), &surface);
+    let into = planes.open(surface).expect("a twin of the target's grid");
+    assert_eq!(into.source_size, (800, 600));
+    assert_eq!(into.source_logical_size, (800, 600));
+    assert_eq!(into.destination_size, (480, 360));
+    assert_eq!(into.destination_logical_size, (640, 480));
+    let (back, _) = planes.close().expect("the open span");
+    assert_eq!(back.source_size, (480, 360));
+    assert_eq!(back.source_logical_size, (640, 480));
+    assert_eq!(back.destination_size, (800, 600));
+    assert_eq!(back.destination_logical_size, (800, 600));
 }
 
 #[test]
@@ -399,7 +437,11 @@ fn a_refused_plane_is_remembered_until_a_plane_is_installed_or_taken() {
     planes.replace_plane(handle(0x20), &sized_surface((800, 600), format));
     assert!(!planes.refused_for(&surface(format)), "a new plane");
     planes.note_refused(&surface(format));
-    let taken: Vec<u64> = planes.take_planes().into_iter().map(|h| h.raw()).collect();
+    let taken: Vec<u64> = planes
+        .take_planes()
+        .into_iter()
+        .map(MetalHandle::raw)
+        .collect();
     assert_eq!(taken, vec![0x20]);
     assert!(!planes.refused_for(&surface(format)), "a taken plane");
 }
@@ -412,9 +454,13 @@ fn an_abandoned_span_carries_nothing_back() {
     assert!(planes.open(surface(format)).is_some());
     planes.abandon_span();
     assert!(planes.close().is_none());
-    let taken: Vec<u64> = planes.take_planes().into_iter().map(|h| h.raw()).collect();
+    let taken: Vec<u64> = planes
+        .take_planes()
+        .into_iter()
+        .map(MetalHandle::raw)
+        .collect();
     assert_eq!(taken, vec![0x20]);
-    assert!(planes.take_planes().is_empty());
+    assert_eq!(planes.take_planes(), Vec::new());
 }
 
 #[test]
@@ -493,7 +539,11 @@ fn a_dropped_frame_and_a_taken_plane_forget_the_targets() {
     assert!(!planes.targets_known(), "the dropped frame's bindings");
 
     planes.note_targets(None);
-    let taken: Vec<u64> = planes.take_planes().into_iter().map(|h| h.raw()).collect();
+    let taken: Vec<u64> = planes
+        .take_planes()
+        .into_iter()
+        .map(MetalHandle::raw)
+        .collect();
     assert_eq!(taken, vec![0x20]);
     assert!(
         !planes.targets_known(),

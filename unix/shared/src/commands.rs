@@ -683,6 +683,12 @@ pub enum BlitCommandType {
 ///   `src_offset` / `dst_offset` = byte offsets, `byte_size` = copy
 ///   size in bytes. `mip_level` / `origin_*` / `region_*` /
 ///   `bytes_per_row` unused.
+/// - `TransferDepth`: `src_handle` / `dst_handle` = textures, `mip_level`
+///   selects the source mip, `dst_mip_level` the destination mip, and
+///   `src_offset` is the compute pipeline handle. `dst_offset` packs the
+///   source texture's logical extent as `(width as u64) << 32 | height`, and
+///   `byte_size` packs the destination texture's logical extent the same
+///   way; zero means the level's own extent. Other fields unused.
 /// - `GenerateMipmaps`: `dst_handle` = texture. All other fields
 ///   unused — the encoder reads dimensions / mip count / pixel
 ///   format off the `MTLTexture` itself.

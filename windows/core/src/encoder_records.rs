@@ -93,10 +93,14 @@ record!(DepthTransferRecord {
     destination_level: u32,
     source_width: u32,
     source_height: u32,
+    source_logical_width: u32,
+    source_logical_height: u32,
     source_format: u32,
     source_samples: u32,
     destination_width: u32,
     destination_height: u32,
+    destination_logical_width: u32,
+    destination_logical_height: u32,
     destination_format: u32,
     reserved: u32
 });

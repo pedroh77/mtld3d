@@ -71,8 +71,14 @@ kernel void transfer({depth_argument} {stencil_argument}
     device float* od [[buffer(2)]], {stencil_output}
     constant uint* sizes [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {{
     if (p.x >= sizes[2] || p.y >= sizes[3]) return;
-    uint2 source = min(uint2(((2*p.x+1)*sizes[0])/(2*sizes[2]),
-                            ((2*p.y+1)*sizes[1])/(2*sizes[3])), uint2(sizes[0]-1, sizes[1]-1));
+    ulong x_num = (ulong(p.x) * 2ul + 1ul) * ulong(sizes[10]);
+    ulong x_den = 2ul * ulong(sizes[2]);
+    ulong y_num = (ulong(p.y) * 2ul + 1ul) * ulong(sizes[11]);
+    ulong y_den = 2ul * ulong(sizes[3]);
+    if (x_num >= x_den * ulong(sizes[8]) || y_num >= y_den * ulong(sizes[9])) return;
+    ulong x = x_num * ulong(sizes[0]) / (x_den * ulong(sizes[8]));
+    ulong y = y_num * ulong(sizes[1]) / (y_den * ulong(sizes[9]));
+    uint2 source = uint2(uint(x), uint(y));
     od[p.y * sizes[6] + p.x] = {depth_read};
     {stencil_read}
 }}
@@ -147,6 +153,8 @@ pub fn encode(
     let height = (source.height() >> source_level).max(1);
     let out_width = (destination.width() >> destination_level).max(1);
     let out_height = (destination.height() >> destination_level).max(1);
+    let src_logical = unpack_logical_extent(command.dst_offset, (width, height));
+    let dst_logical = unpack_logical_extent(command.byte_size, (out_width, out_height));
     diagnostics::depth_transfer(
         cb,
         &diagnostics::DepthTransfer {
@@ -161,7 +169,11 @@ pub fn encode(
     let stencil = source.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
         && destination.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
     let device = source.device();
-    let resample = source.sampleCount() != 1 || width != out_width || height != out_height;
+    let resample = source.sampleCount() != 1
+        || width != out_width
+        || height != out_height
+        || src_logical != dst_logical;
+    let partial_destination = dst_logical.0 > src_logical.0 || dst_logical.1 > src_logical.1;
     let input_set = if resample && source.sampleCount() == 1 {
         let Some(set) = planes.acquire(&device, width, height, stencil, stamp, None) else {
             log::error!(
@@ -194,6 +206,18 @@ pub fn encode(
             log::error!(target: LOG_TARGET, "depth transfer: missing resample pipeline");
             return false;
         };
+        if partial_destination
+            && !extract_planes(
+                cb,
+                &destination,
+                destination_level,
+                out_width,
+                out_height,
+                &output,
+            )
+        {
+            return false;
+        }
         let input = if let Some(set) = input_set {
             let input = planes.view(set, width, stencil);
             if !extract_planes(cb, &source, source_level, width, height, &input) {
@@ -272,9 +296,13 @@ pub fn encode(
             input.as_ref().map_or(0, |p| p.stencil_pitch),
             output.depth_pitch / 4,
             output.stencil_pitch,
+            src_logical.0,
+            src_logical.1,
+            dst_logical.0,
+            dst_logical.1,
         ]
         .map(|n| u32::try_from(n).expect("Metal depth dimensions fit u32"));
-        // SAFETY: the encoder copies this eight-word kernel argument before returning.
+        // SAFETY: the encoder copies this twelve-word kernel argument before returning.
         unsafe {
             compute.setBytes_length_atIndex(
                 core::ptr::NonNull::from(&sizes).cast(),
@@ -347,6 +375,18 @@ pub fn encode(
     }
     blit.endEncoding();
     true
+}
+
+/// Unpack a packed logical extent, falling back to the level's own extent.
+fn unpack_logical_extent(packed: u64, fallback: (usize, usize)) -> (usize, usize) {
+    if packed == 0 {
+        return fallback;
+    }
+    let width = usize::try_from(packed >> 32).unwrap_or(fallback.0).max(1);
+    let height = usize::try_from(packed & u64::from(u32::MAX))
+        .unwrap_or(fallback.1)
+        .max(1);
+    (width, height)
 }
 
 /// Private depth and stencil planes a device's depth transfers reuse.

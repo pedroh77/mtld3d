@@ -1129,7 +1129,9 @@ impl Pass {
         // What the draws of either half did to the depth planes.
         self.depth_flags |=
             next.depth_flags & (PassDepthFlags::USED | PassDepthFlags::STENCIL_WRITTEN);
-        self.depth_write_draws = self.depth_write_draws.saturating_add(next.depth_write_draws);
+        self.depth_write_draws = self
+            .depth_write_draws
+            .saturating_add(next.depth_write_draws);
         self.has_counting_visibility |= next.has_counting_visibility;
         // Whether this pass's first draw covers render target 0 stays this
         // pass's own: the joined draws run after it.
@@ -1657,6 +1659,18 @@ pub struct FrameReset {
     pub continues_frame: bool,
 }
 
+/// A pending boundary survives depth-only passes until the next colour pass opens.
+enum SceneCapture {
+    Idle,
+    Queued,
+}
+
+impl SceneCapture {
+    const fn take_for_pass(&mut self, attach_color: bool) -> bool {
+        attach_color && matches!(core::mem::replace(self, Self::Idle), Self::Queued)
+    }
+}
+
 /// Pass-management state machine.
 ///
 /// Owned by the encoder thread's `FrameEncoder`; every frame begins with
@@ -1775,7 +1789,7 @@ pub struct PassState {
     /// Drained into the next pass's `capture_scene_color` at `ensure_pass_open`,
     /// like `pending_leading_blits`. Retained across a depth-only half pass so
     /// the inner pass that actually draws takes the copy.
-    pending_scene_color_capture: bool,
+    pending_scene_color_capture: SceneCapture,
 
     /// Color-attachment textures that have already been used as an rt this D3D9 frame.
     ///
@@ -2061,7 +2075,7 @@ impl PassState {
             viewport_jitter: [0, 0],
             last_emitted_viewport: None,
             pending_leading_blits: Vec::new(),
-            pending_scene_color_capture: false,
+            pending_scene_color_capture: SceneCapture::Idle,
             seen_color_rts: FxHashSet::with_capacity_and_hasher(4, FxBuildHasher),
             seen_depth_rts: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
             blit_written_rts: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
@@ -2210,7 +2224,7 @@ impl PassState {
         self.pending_depth_clear = None;
         self.pending_stencil_clear = None;
         self.pending_leading_blits.clear();
-        self.pending_scene_color_capture = false;
+        self.pending_scene_color_capture = SceneCapture::Idle;
         // Keep the frame-scoped seen-rt and blit-written sets across a mid-frame
         // flush: the D3D9 frame continues, so the targets already drawn or
         // copied into keep their VRAM content and their first use in the
@@ -3820,8 +3834,7 @@ impl PassState {
         // A queued scene-colour capture rides the next pass that has a colour
         // attachment to copy. A depth-only half leaves it queued for the inner
         // pass `open_pass` pushes next.
-        let capture_scene_color =
-            attach_color && core::mem::take(&mut self.pending_scene_color_capture);
+        let capture_scene_color = self.pending_scene_color_capture.take_for_pass(attach_color);
 
         // Rule A (FIRST_USE_DONTCARE) is only safe when the new pass
         // will WRITE the entire attachment — otherwise `DontCare` lets
@@ -4262,7 +4275,7 @@ impl PassState {
     /// about. [`Self::ensure_pass_open`] drains the flag into that pass, and
     /// the pass rules treat the pass it lands on as a barrier.
     pub const fn queue_scene_color_capture(&mut self) {
-        self.pending_scene_color_capture = true;
+        self.pending_scene_color_capture = SceneCapture::Queued;
     }
 
     /// Queue `blit` after everything D3D9 ordered before it, clears included.
@@ -5351,7 +5364,7 @@ impl PassState {
 
     /// The viewport jitter the draws from now on take.
     #[must_use]
-    pub fn viewport_jitter(&self) -> (f32, f32) {
+    pub const fn viewport_jitter(&self) -> (f32, f32) {
         (
             f32::from_bits(self.viewport_jitter[0]),
             f32::from_bits(self.viewport_jitter[1]),
@@ -5896,9 +5909,7 @@ impl PassState {
             let has_draw = !p.leading_blits.is_empty()
                 || p.capture_scene_color
                 || !p.color_resolve_texture.is_null()
-                || p.extra_color
-                    .iter()
-                    .any(|a| !a.resolve_texture.is_null())
+                || p.extra_color.iter().any(|a| !a.resolve_texture.is_null())
                 || p.commands.iter().any(Command::is_draw);
             // Any colour target of the pass with a Clear makes the colour
             // side a candidate; the whole set then moves together.
@@ -6617,8 +6628,9 @@ impl PassState {
             FxHashSet::with_capacity_and_hasher(self.seen_color_rts.len(), FxBuildHasher);
         for pass in self.passes.iter_mut().rev() {
             let has_draw = pass.commands.iter().any(Command::is_draw);
-            let color_writes =
-                has_draw || pass.capture_scene_color || matches!(pass.color_load, ColorLoad::Clear { .. });
+            let color_writes = has_draw
+                || pass.capture_scene_color
+                || matches!(pass.color_load, ColorLoad::Clear { .. });
             if !pass.color_msaa_texture.is_null()
                 && color_writes
                 && resolved.insert((pass.color_texture, pass.color_subresource))
@@ -7078,6 +7090,29 @@ enum BlitEffect {
     Neither,
 }
 
+/// Whether a `TransferDepth` writes every destination texel from its source.
+///
+/// The packed logical extents in `dst_offset` and `byte_size` are absent (zero)
+/// for a transfer of the level's own extent. Otherwise the destination must
+/// fit inside the source's logical extent on both axes, since destination
+/// texels beyond it keep their previous value.
+fn depth_transfer_overwrites_whole_level(blit: &BlitCommand) -> bool {
+    if blit.dst_offset == 0 {
+        return true;
+    }
+    let unpack = |packed: u64| -> Option<(u32, u32)> {
+        let width = u32::try_from(packed >> 32).ok()?;
+        let height = u32::try_from(packed & u64::from(u32::MAX)).ok()?;
+        (width > 0 && height > 0).then_some((width, height))
+    };
+    let (Some((src_w, src_h)), Some((dst_w, dst_h))) =
+        (unpack(blit.dst_offset), unpack(blit.byte_size))
+    else {
+        return false;
+    };
+    src_w >= dst_w && src_h >= dst_h
+}
+
 /// Classify `blit` against `target` for Rule I.
 ///
 /// A blit that takes the texture as its source reads it, and so does a
@@ -7086,12 +7121,16 @@ enum BlitEffect {
 /// slice and level at origin zero, one plane deep, with the region the size
 /// of that level. A depth transfer overwrites a depth target when it lands
 /// on the same level: the unix encoder (`metal::depth_transfer::encode`)
-/// ignores the region fields and always writes slice 0 of `dst_mip_level`
-/// from origin zero at that level's full extent, resampling the source when
-/// the sizes differ. It writes the depth plane in every case and the stencil
-/// plane only when both ends carry one, which is why a stencil clear is no
-/// candidate. Every other write (a partial copy, a buffer upload) counts as
-/// neither. An unknown variant touching the texture at either end is a read.
+/// ignores the origin and region fields and always writes slice 0 of
+/// `dst_mip_level` from origin zero at that level's full extent, resampling
+/// the source when the sizes differ. It preserves destination texels outside
+/// the source's logical extent, so it only counts as overwriting the whole
+/// level when the destination's logical extent is no larger than the source's
+/// on either axis (or the packed extents are absent). It writes the depth
+/// plane in every case and the stencil plane only when both ends carry one,
+/// which is why a stencil clear is no candidate. Every other write (a partial
+/// copy, a buffer upload) counts as neither. An unknown variant touching the
+/// texture at either end is a read.
 fn blit_effect_on(
     blit: &BlitCommand,
     target: &ClearedTarget,
@@ -7120,6 +7159,7 @@ fn blit_effect_on(
                 && target.slice == 0
                 && handle_names_texture(blit.dst_handle, target.texture, texture_view_to_base)
                 && blit.dst_mip_level == target.level
+                && depth_transfer_overwrites_whole_level(blit)
             {
                 BlitEffect::Overwrites
             } else {

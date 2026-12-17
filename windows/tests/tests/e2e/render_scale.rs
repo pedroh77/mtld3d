@@ -2077,13 +2077,11 @@ fn a_submission_ending_on_a_small_target_hands_its_depth_to_the_next_one() {
 }
 
 #[test]
-fn a_scaled_target_over_an_unscaled_depth_surface_keeps_its_depth_on_the_scaled_grid() {
-    // The reverse pairing, pinned at what it does: the back buffer, scaled to
-    // 480x360, over an 800x600 depth surface, which is not the back buffer's
-    // size and stays unscaled. Depth the back buffer writes over x < 320
-    // lands on the depth surface's texels x < 240, the scaled grid's, so a
-    // pass through an unscaled 800x600 target reads it there. D3D9 reads it
-    // at x < 320, y < 480, where (280, 100) and (280, 400) would be black.
+fn a_scaled_target_writes_back_depth_in_the_unscaled_surfaces_logical_coordinates() {
+    // A 640x480 back buffer at 75% writes its left half to the 480x360 raster.
+    // Switching to the large target carries the twin back to the 800x600
+    // depth surface. The written rectangle must cover 320x480 logical pixels,
+    // including the area beyond the raw raster's 240x360 rectangle.
     let h = depth_harness_at_three_quarters();
     let back_buffer = h.render_target(0);
     let depth = h.create_depth_stencil_surface(800, 600, D3DFMT_D24S8);
@@ -2114,16 +2112,18 @@ fn a_scaled_target_over_an_unscaled_depth_surface_keeps_its_depth_on_the_scaled_
     );
     assert_eq!(h.end_scene(), 0);
 
-    assert_pixel_eq(
-        h.read_pixel(100, 100),
-        BLACK,
-        "inside both grids' written area",
-    );
-    for (x, y) in [(280, 100), (280, 400), (500, 100)] {
+    for (x, y) in [(100, 100), (280, 100), (280, 400), (318, 478)] {
+        assert_pixel_eq(
+            h.read_pixel(x, y),
+            BLACK,
+            &format!("({x}, {y}) must retain the near depth after write-back"),
+        );
+    }
+    for (x, y) in [(322, 100), (500, 100), (280, 482)] {
         assert_pixel_eq(
             h.read_pixel(x, y),
             GREEN,
-            &format!("({x}, {y}) lies past the scaled grid's written texels"),
+            &format!("({x}, {y}) must retain the clear depth outside the logical rectangle"),
         );
     }
 }

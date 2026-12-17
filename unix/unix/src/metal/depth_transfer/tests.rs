@@ -104,3 +104,19 @@ fn retired_plane_sets_are_trimmed() {
     pool.end_submission(&stamp(8, &draw, &upload));
     assert_eq!(pool.len(), SPARE_PLANE_SETS);
 }
+
+/// Logical extents decode as width and height.
+///
+/// Zero falls back to the texture extent on both ends of the transfer.
+#[test]
+fn logical_extents_unpack_with_a_texture_extent_fallback() {
+    assert_eq!(unpack_logical_extent(0, (800, 600)), (800, 600));
+    assert_eq!(
+        unpack_logical_extent((640u64 << 32) | 0x01e0, (800, 600)),
+        (640, 480)
+    );
+    assert_eq!(
+        unpack_logical_extent((800u64 << 32) | 0x0258, (320, 240)),
+        (800, 600)
+    );
+}

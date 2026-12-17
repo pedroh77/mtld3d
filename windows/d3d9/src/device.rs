@@ -10605,11 +10605,13 @@ extern "system" fn device_stretch_rect(
                 source: StretchKind::DepthStencil(*src_handle),
                 source_level: 0,
                 source_size: src_info.texture_size,
+                source_logical_size: (src_info.width, src_info.height),
                 source_format,
                 source_samples: src_info.sample_count,
                 destination: StretchKind::DepthStencil(*dst_handle),
                 destination_level: 0,
                 destination_size: dst_info.texture_size,
+                destination_logical_size: (dst_info.width, dst_info.height),
                 destination_format,
             };
             if dev.frame_dump.active {
@@ -12468,8 +12470,7 @@ extern "system" fn device_clear(
     if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
         let clear_full_planes = (rects.is_null() && !scissor_on).then(|| {
             let clears_z = flags & D3DCLEAR_ZBUFFER != 0;
-            let clears_s =
-                (flags & D3DCLEAR_STENCIL != 0) || dev.reactive_clears_stencil(flags);
+            let clears_s = (flags & D3DCLEAR_STENCIL != 0) || dev.reactive_clears_stencil(flags);
             (clears_z, clears_s)
         });
         dev.open_depth_span_for_clear(clear_full_planes);

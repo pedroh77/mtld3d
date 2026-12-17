@@ -178,11 +178,13 @@ impl FrameEncoder {
             source,
             source_level,
             source_size,
+            source_logical_size,
             source_format,
             source_samples,
             destination,
             destination_level,
             destination_size: (width, height),
+            destination_logical_size,
             destination_format,
         } = transfer;
         if source.is_null() || destination.is_null() {
@@ -206,9 +208,16 @@ impl FrameEncoder {
         command.mip_level = source_level;
         command.dst_mip_level = destination_level;
         let same_extent = source_size == (width, height);
+        let same_logical = source_logical_size == destination_logical_size;
+        let pack_extent =
+            |(width, height): (u32, u32)| (u64::from(width) << 32) | u64::from(height);
         // A same-shaped single-sample pair is a plain texture copy; anything
         // else goes through the transfer, which resamples only when it must.
-        if source_samples > 1 || !same_extent || source_format != destination_format {
+        if source_samples > 1
+            || !same_extent
+            || !same_logical
+            || source_format != destination_format
+        {
             let stencil = source_format == PixelFormat::Depth32FloatStencil8
                 && destination_format == PixelFormat::Depth32FloatStencil8;
             let kind = match (source_samples > 1, stencil) {
@@ -218,7 +227,7 @@ impl FrameEncoder {
                 (true, true) => DepthTransferKind::MultisampleDepthStencil,
             };
             let slot = &mut self.depth_transfer.pipelines[kind as usize];
-            if slot.is_null() && (source_samples > 1 || !same_extent) {
+            if slot.is_null() && (source_samples > 1 || !same_extent || !same_logical) {
                 let Some(pipeline) =
                     crate::metal::depth_transfer::create_pipeline(self.device_handle, kind)
                 else {
@@ -229,6 +238,8 @@ impl FrameEncoder {
             }
             command.cmd = BlitCommandType::TransferDepth as u32;
             command.src_offset = slot.raw();
+            command.dst_offset = pack_extent(source_logical_size);
+            command.byte_size = pack_extent(destination_logical_size);
         }
         self.pass_state
             .push_leading_blit_after_clears(command, "depth_transfer");
@@ -270,15 +281,19 @@ impl FrameEncoder {
         // SAFETY: the destination was resolved from this encoder's live texture cache.
         let destination = unsafe { MetalHandle::<MTLTextureKind>::new(destination) };
         self.pass_state.note_ordered_texture_write(destination);
+        let source_size = self.pass_state.current_depth_size();
+        let destination_size = (info.width(), info.height());
         self.queue_depth_transfer(&DepthTransfer {
             source,
             source_level: self.pass_state.current_depth_level(),
-            source_size: self.pass_state.current_depth_size(),
+            source_size,
+            source_logical_size: destination_size,
             source_format,
             source_samples: self.pass_state.current_depth_sample_count(),
             destination,
             destination_level: 0,
-            destination_size: (info.width(), info.height()),
+            destination_size,
+            destination_logical_size: destination_size,
             destination_format: info.pixel_format(),
         });
     }

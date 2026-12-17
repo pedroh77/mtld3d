@@ -102,7 +102,8 @@ impl DeviceInner {
         let Some(has_stencil) = self.classified_mixed_targets() else {
             return;
         };
-        if self.temporal.reactive_mask() || draw_reads_or_writes(self.render_states(), has_stencil) {
+        if self.temporal.reactive_mask() || draw_reads_or_writes(self.render_states(), has_stencil)
+        {
             self.open_span_over_mixed_targets();
         } else {
             self.detach_depth_over_mixed_targets();
@@ -246,7 +247,7 @@ impl DeviceInner {
     }
 
     /// Forget the open span of a frame that is dropped whole, which carries nothing back.
-    pub fn abandon_depth_span(&mut self) {
+    pub const fn abandon_depth_span(&mut self) {
         self.depth_plane.abandon_span();
     }
 

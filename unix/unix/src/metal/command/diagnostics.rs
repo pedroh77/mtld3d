@@ -160,11 +160,13 @@ pub struct DepthTransferResample<'a> {
     pub output_depth: &'a ProtocolObject<dyn MTLBuffer>,
     /// The output stencil plane, absent when the transfer carries no stencil.
     pub output_stencil: Option<&'a ProtocolObject<dyn MTLBuffer>>,
-    /// The kernel's eight-word argument: source extent, output extent, four row strides.
+    /// The kernel's twelve-word argument: texture extents, row strides, logical extents.
     ///
-    /// A depth stride counts floats and a stencil stride bytes, in the order
-    /// input depth, input stencil, output depth, output stencil.
-    pub sizes: [u32; 8],
+    /// Source and output texture extents, four row strides (a depth stride
+    /// counts floats and a stencil stride bytes, in the order input depth,
+    /// input stencil, output depth, output stencil), then the source and
+    /// output logical extents.
+    pub sizes: [u32; 12],
     pub grid: MTLSize,
     pub threadgroup: MTLSize,
 }

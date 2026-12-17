@@ -144,7 +144,7 @@ fn execute_control(
         }
         EncoderOpcode::TemporalUpscaleScene => {
             let r = borrow::<records::TemporalUpscaleRecord>(payload)?;
-            enc.begin_temporal_upscale_scene(mtld3d_core::temporal::TemporalUpscaleScene {
+            enc.begin_temporal_upscale_scene(&mtld3d_core::temporal::TemporalUpscaleScene {
                 src_color_tex: r.src_color_tex,
                 dst_color_tex: r.dst_color_tex,
                 world_depth_tex: r.world_depth_tex,
@@ -204,10 +204,15 @@ fn execute_control(
                 destination: texture_handle(surface_handle(enc, &r.destination)?),
                 source_level: r.source_level,
                 source_size: (r.source_width, r.source_height),
+                source_logical_size: (r.source_logical_width, r.source_logical_height),
                 source_format: pixel_format(r.source_format)?,
                 source_samples: byte(r.source_samples)?,
                 destination_level: r.destination_level,
                 destination_size: (r.destination_width, r.destination_height),
+                destination_logical_size: (
+                    r.destination_logical_width,
+                    r.destination_logical_height,
+                ),
                 destination_format: pixel_format(r.destination_format)?,
             };
             enc.resolve_depth_surface(&transfer, r.source.texture_id());

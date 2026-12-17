@@ -510,11 +510,15 @@ pub struct RetiredColorTarget {
 /// One whole-level depth transfer between two depth textures.
 ///
 /// `source_size` is the extent of the source level and `destination_size`
-/// that of the destination level. The two may differ, in which case each
-/// destination texel takes the nearest source texel. A multisampled source
-/// contributes sample zero, which is what the D3D9 RESZ hack and a
-/// depth-to-depth `StretchRect` resolve deliver. The stencil plane travels
-/// when both ends carry one.
+/// that of the destination level. `source_logical_size` and
+/// `destination_logical_size` are the extents D3D9 reports for the same two
+/// surfaces, which differ from the texture extents under `render.scale` and
+/// between a depth surface and a twin at another target's grid. A destination
+/// texel takes the nearest source texel at the same logical coordinate, and
+/// destination texels outside the source's logical extent keep their value.
+/// A multisampled source contributes sample zero, which is what the D3D9 RESZ
+/// hack and a depth-to-depth `StretchRect` resolve deliver. The stencil plane
+/// travels when both ends carry one.
 ///
 /// The encoder works on Metal handles, the default `E`. The API thread
 /// names each end as a [`StretchKind`], since it holds no handle for a level
@@ -523,11 +527,13 @@ pub struct DepthTransfer<E = MetalHandle<MTLTextureKind>> {
     pub source: E,
     pub source_level: u32,
     pub source_size: (u32, u32),
+    pub source_logical_size: (u32, u32),
     pub source_format: PixelFormat,
     pub source_samples: u8,
     pub destination: E,
     pub destination_level: u32,
     pub destination_size: (u32, u32),
+    pub destination_logical_size: (u32, u32),
     pub destination_format: PixelFormat,
 }
 
@@ -1050,7 +1056,7 @@ pub struct FrameData {
     /// Saved by the API thread at the frame's depth-only clear (or the capture
     /// point) and copied into the submission so the submit thread reads it with
     /// no access to guest memory. Zeroed when the frame carried no camera, and
-    /// when [`mtld3d_core::temporal::scene_hook_enabled`] is off nothing ever
+    /// when [`crate::temporal::scene_hook_enabled`] is off nothing ever
     /// writes it.
     pub scene_camera: SceneCameraPayload,
 }

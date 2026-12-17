@@ -7967,6 +7967,37 @@ fn rule_i_takes_a_depth_transfer_as_the_whole_level_whatever_its_region() {
 }
 
 #[test]
+fn rule_i_keeps_a_clear_outside_a_depth_transfers_logical_extent() {
+    // A transfer from a 640x480 logical source into an 800x600 logical
+    // destination leaves destination texels past 640 or 480 untouched, so a
+    // clear of that destination still reaches them.
+    let pack = |(width, height): (u32, u32)| (u64::from(width) << 32) | u64::from(height);
+    let mut s = resz_clear_then_msaa_draw(false, |_| {});
+    let mut blit = depth_transfer(resz_ds(), resz_intz());
+    blit.dst_offset = pack((640, 480));
+    blit.byte_size = pack((800, 600));
+    s.push_leading_blit_after_clears(blit, "test");
+    sample_intz_on_the_backbuffer(&mut s);
+    s.drop_overwritten_clear_only_passes();
+    assert!(
+        clears_depth_of(&s, resz_intz()),
+        "a partial transfer preserves the destination outside its source's logical extent"
+    );
+
+    // A destination no larger than the source on either axis is still
+    // overwritten whole.
+    let mut s = resz_clear_then_msaa_draw(false, |_| {});
+    let mut blit = depth_transfer(resz_ds(), resz_intz());
+    blit.dst_offset = pack((800, 600));
+    blit.byte_size = pack((640, 480));
+    s.push_leading_blit_after_clears(blit, "test");
+    sample_intz_on_the_backbuffer(&mut s);
+    s.drop_overwritten_clear_only_passes();
+    assert!(!clears_depth_of(&s, resz_intz()));
+    assert!(leads_with_intz_transfer(&s, 1));
+}
+
+#[test]
 fn rule_i_keeps_a_clear_read_before_the_overwrite() {
     // A sampler bind of INTZ in the draw pass reads the cleared depth.
     let mut s = resz_clear_then_msaa_draw(false, |s| {

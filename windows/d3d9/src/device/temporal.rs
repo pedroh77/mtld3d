@@ -522,11 +522,13 @@ impl DeviceInner {
             source: scene.texture.end(),
             source_level: scene.texture.metal_level(),
             source_size: size,
+            source_logical_size: scene.logical_size,
             source_format: format,
             source_samples: samples,
             destination: StretchKind::DepthStencil(destination),
             destination_level: 0,
             destination_size: size,
+            destination_logical_size: scene.logical_size,
             destination_format: format,
         };
         self.push_control(ResolveDepthSurfaceOp { transfer });
@@ -592,15 +594,14 @@ impl DeviceInner {
             return None;
         }
         let handle = surface.metal_depth_handle();
-        let (identity, size) = if !handle.is_null() {
-            (DepthIdentity::Handle(handle), scale.size(logical))
-        } else if let Some(info) = surface.depth_texture_info() {
+        let (identity, size) = if handle.is_null() {
+            let info = surface.depth_texture_info()?;
             (
                 DepthIdentity::Texture(info.texture_id),
                 (info.width, info.height),
             )
         } else {
-            return None;
+            (DepthIdentity::Handle(handle), scale.size(logical))
         };
         Some(ScaledDepth {
             identity,

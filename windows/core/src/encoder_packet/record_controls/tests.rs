@@ -111,11 +111,13 @@ fn a_depth_transfer_names_a_texture_end_by_its_texture_and_level() {
                     source: StretchKind::DepthStencil(plane),
                     source_level: 0,
                     source_size: (320, 240),
+                    source_logical_size: (640, 480),
                     source_format: PixelFormat::Depth32FloatStencil8,
                     source_samples: 1,
                     destination: StretchKind::Texture(info),
                     destination_level: 1,
                     destination_size: (240, 180),
+                    destination_logical_size: (480, 360),
                     destination_format: PixelFormat::Depth32FloatStencil8,
                 },
             },
@@ -137,8 +139,19 @@ fn a_depth_transfer_names_a_texture_end_by_its_texture_and_level() {
     assert_eq!((record.source_level, record.destination_level), (0, 1));
     assert_eq!((record.source_width, record.source_height), (320, 240));
     assert_eq!(
+        (record.source_logical_width, record.source_logical_height),
+        (640, 480)
+    );
+    assert_eq!(
         (record.destination_width, record.destination_height),
         (240, 180)
+    );
+    assert_eq!(
+        (
+            record.destination_logical_width,
+            record.destination_logical_height
+        ),
+        (480, 360)
     );
     assert_eq!(record.reserved, 0);
     assert!(recorder.rejected_ops.is_empty());

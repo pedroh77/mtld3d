@@ -3183,6 +3183,7 @@ impl FrameEncoder {
                 source: src,
                 source_level: self.pass_state.current_depth_level(),
                 source_size: (width, height),
+                source_logical_size: (width, height),
                 source_format,
                 source_samples: samples,
                 // SAFETY: `dst` is a Metal texture handle the encoder's typed
@@ -3190,6 +3191,7 @@ impl FrameEncoder {
                 destination: unsafe { MetalHandle::<MTLTextureKind>::new(dst) },
                 destination_level: 0,
                 destination_size: (dst_w, dst_h),
+                destination_logical_size: (dst_w, dst_h),
                 destination_format: dst_format,
             });
             return;
@@ -3260,11 +3262,13 @@ impl FrameEncoder {
                     source: transfer.destination,
                     source_level: transfer.destination_level,
                     source_size: transfer.destination_size,
+                    source_logical_size: transfer.destination_logical_size,
                     source_format: transfer.destination_format,
                     source_samples: 1,
                     destination: transfer.source,
                     destination_level: transfer.source_level,
                     destination_size: transfer.source_size,
+                    destination_logical_size: transfer.source_logical_size,
                     destination_format: transfer.source_format,
                 },
                 texture,
@@ -5697,7 +5701,7 @@ impl FrameEncoder {
     /// a step past its pass.
     pub fn begin_temporal_upscale_scene(
         &mut self,
-        scene: mtld3d_core::temporal::TemporalUpscaleScene,
+        scene: &mtld3d_core::temporal::TemporalUpscaleScene,
     ) {
         self.end_current_pass("temporal_upscale");
         let flags = mtld3d_core::temporal::UpscaleFlags::from_bits_truncate(
