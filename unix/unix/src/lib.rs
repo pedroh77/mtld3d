@@ -21,7 +21,7 @@ pub use metal::{
     PresentHookFn, PresentTemporalInfo, SceneHookFn, SceneHookInfo, current_present_depth,
     current_present_scene_color, current_present_temporal_info, f64_to_u32_saturating,
     load_scene_hook, retain_attached_view, run_on_main_thread, run_on_main_thread_async,
-    scene_hook_registered, set_depth_capture_enabled, set_present_hook,
+    scene_hook_registered, set_depth_capture_enabled, set_present_hook, set_present_wait_hook,
     set_scene_color_capture_enabled, set_scene_hook, view_pixels,
 };
 

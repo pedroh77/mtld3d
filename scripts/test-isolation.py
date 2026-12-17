@@ -24,6 +24,7 @@ NATIVE_EXPORTS = [
     "_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8",
     "_mtld3d_set_lock_memory_source",
     # The MacBeth C hooks and the getters a hook reads its frame through.
+    "_mtld3d_set_present_wait_hook", "_mtld3d_set_scene_color_requirements",
     "_mtld3d_set_present_hook", "_mtld3d_set_scene_hook",
     "_mtld3d_set_depth_capture_enabled", "_mtld3d_set_scene_color_capture_enabled",
     "_mtld3d_set_temporal_config", "_mtld3d_set_camera_provider",

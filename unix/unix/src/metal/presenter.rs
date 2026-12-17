@@ -105,6 +105,27 @@ pub type PresentHookFn = unsafe extern "C" fn(
 static PRESENT_HOOK_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PRESENT_HOOK_USERDATA: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 
+/// The native host installs one process-wide callback alongside its present hook.
+///
+/// It belongs to the host, independent of any device or view. Like the present
+/// hook, its code stays loaded for the lifetime of the process.
+static PRESENT_WAIT_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Register or clear the native host's wait before drawable acquisition.
+pub fn set_present_wait_hook(cb: Option<extern "C" fn()>) {
+    let ptr = cb.map_or(core::ptr::null_mut(), |f| f as *mut core::ffi::c_void);
+    PRESENT_WAIT_FN.store(ptr, Ordering::Release);
+}
+
+fn wait_for_host() {
+    let ptr = PRESENT_WAIT_FN.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: only set_present_wait_hook writes this slot, from a host function pointer.
+        let wait: extern "C" fn() = unsafe { core::mem::transmute(ptr) };
+        wait();
+    }
+}
+
 /// Register or clear the optional host C present hook.
 pub fn set_present_hook(cb: Option<PresentHookFn>, userdata: *mut core::ffi::c_void) {
     PRESENT_HOOK_USERDATA.store(userdata, Ordering::Release);
@@ -416,7 +437,7 @@ impl Drop for PresentSceneColorGuard {
 
 /// What the frame's `MetalFX` temporal scaler did for the present being handled.
 ///
-/// Copied out of the presenting packet into [`CURRENT_PRESENT_TEMPORAL`] for the
+/// Copied out of the presenting packet into `CURRENT_PRESENT_TEMPORAL` for the
 /// phase-0 present hook, so a host that runs both the temporal scaler and frame
 /// generation builds its interpolator from the scaler the frame actually ran,
 /// with the jitter that frame used.
@@ -1562,6 +1583,8 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
         drop_front(state, seq);
         return true;
     };
+    // No queue lock or scarce drawable held during a host deadline or interpolation wait.
+    wait_for_host();
     mtld3d_shared::crumb!("present:nextdraw", seq);
     let mut drawable_wait_ns: u64 = 0;
     let drawable = {

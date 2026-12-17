@@ -2705,6 +2705,7 @@ NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # MacBeth host calls into: the present, scene and capture hooks, the temporal
 # config and camera provider, and the getters a hook reads its frame through.
 NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source \
+	_mtld3d_set_present_wait_hook _mtld3d_set_scene_color_requirements \
 	_mtld3d_set_present_hook _mtld3d_set_scene_hook _mtld3d_set_depth_capture_enabled \
 	_mtld3d_set_scene_color_capture_enabled _mtld3d_set_temporal_config \
 	_mtld3d_set_camera_provider _mtld3d_get_scene_cas_active _mtld3d_get_present_depth \

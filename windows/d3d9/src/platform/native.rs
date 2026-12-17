@@ -136,6 +136,12 @@ pub extern "system" fn set_present_hook(
     mtld3d_unix::set_present_hook(cb, userdata);
 }
 
+/// Register a host deadline wait before drawable acquisition, or clear it with null.
+#[unsafe(export_name = "mtld3d_set_present_wait_hook")]
+pub extern "system" fn set_present_wait_hook(cb: Option<extern "C" fn()>) {
+    mtld3d_unix::set_present_wait_hook(cb);
+}
+
 /// `mtld3d_set_scene_hook`: register or clear an optional host C pre-HUD scene hook.
 ///
 /// Both halves follow the hook: the core side decides whether the device keeps
@@ -164,8 +170,17 @@ pub extern "system" fn set_depth_capture_enabled(enabled: i32) {
 /// default, where a frame's submit reads one atomic and does nothing else.
 #[unsafe(export_name = "mtld3d_set_scene_color_capture_enabled")]
 pub extern "system" fn set_scene_color_capture_enabled(enabled: i32) {
-    mtld3d_core::temporal::set_scene_color_capture_enabled(enabled != 0);
-    mtld3d_unix::set_scene_color_capture_enabled(enabled != 0);
+    set_scene_color_requirements(enabled, enabled);
+}
+
+/// Request a pre-HUD boundary independently of retaining the scene colour.
+///
+/// A colour copy also needs the boundary. A host that applies scene effects
+/// in place can request the boundary alone and skip the resolve and blit.
+#[unsafe(export_name = "mtld3d_set_scene_color_requirements")]
+pub extern "system" fn set_scene_color_requirements(boundary: i32, snapshot: i32) {
+    mtld3d_core::temporal::set_scene_color_capture_enabled(boundary != 0 || snapshot != 0);
+    mtld3d_unix::set_scene_color_capture_enabled(snapshot != 0);
 }
 
 /// Store the temporal upscaling config, or restore the defaults when `cfg` is null.
@@ -178,7 +193,8 @@ pub unsafe extern "system" fn set_temporal_config(
     cfg: *const mtld3d_core::temporal::Mtld3dTemporalConfig,
 ) {
     // SAFETY: the caller's contract: null or a live config for the call frame.
-    let cfg = unsafe { ValueIn::<mtld3d_core::temporal::Mtld3dTemporalConfig>::read_opt(cfg.cast()) };
+    let cfg =
+        unsafe { ValueIn::<mtld3d_core::temporal::Mtld3dTemporalConfig>::read_opt(cfg.cast()) };
     mtld3d_core::temporal::set_temporal_config(cfg);
 }
 
