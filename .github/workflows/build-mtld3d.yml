@@ -1,0 +1,108 @@
+name: Build mtld3d Native Dylib (macOS arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
+        required: false
+        default: 'mtld3d-v0.19.0-p5'
+      release_title:
+        description: 'Optional GitHub Release title'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'mtld3d-v*'
+
+permissions:
+  contents: write
+
+env:
+  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p5
+  # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
+  # need Wine, and MacBeth supports macOS 14, so build with a 14.0 floor.
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
+
+jobs:
+  build-native-d3d:
+    runs-on: macos-15
+    steps:
+      - name: Checkout mtld3d repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: mtld3d-cargo-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            mtld3d-cargo-${{ runner.os }}-
+
+      - name: Build native arm64 libd3d9.dylib
+        run: |
+          make WINE_SDK=/tmp native-d3d
+
+      - name: Verify exported C symbols and package artifact
+        run: |
+          DYLIB="windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib"
+          test -f "${DYLIB}"
+          nm -gU "${DYLIB}" | grep -E "Direct3DCreate9|mtld3d_set_present_hook|scene_color"
+          nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9$"
+          nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9Ex$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_wait_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_capture_enabled$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_requirements$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_scene_color$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_temporal_info$"
+          vtool -show-build "${DYLIB}" | grep -q "minos 14.0"
+          mkdir -p dist
+          cp "${DYLIB}" dist/libmtld3d-macos-arm64.dylib
+          chmod 755 dist/libmtld3d-macos-arm64.dylib
+          (cd dist && shasum -a 256 libmtld3d-macos-arm64.dylib > libmtld3d-macos-arm64.dylib.sha256)
+          cat dist/libmtld3d-macos-arm64.dylib.sha256
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: libmtld3d-macos-arm64
+          path: |
+            dist/libmtld3d-macos-arm64.dylib
+            dist/libmtld3d-macos-arm64.dylib.sha256
+
+      - name: Publish GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
+          TITLE: ${{ inputs.release_title }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          NOTES="Built from pedroh77/mtld3d@${SHORT_SHA} (${GITHUB_REF_NAME}): the MacBeth patch series (present/scene hooks, depth + scene-colour capture, MetalFX Temporal, scene-only CAS, VSync pacing margin) rebased onto upstream athei/mtld3d v0.19.0.
+
+          SHA-256:
+          \`\`\`
+          $(cat dist/libmtld3d-macos-arm64.dylib.sha256)
+          \`\`\`"
+          RELEASE_TITLE="${TITLE:-${TAG} (MacBeth native arm64 dylib)}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/libmtld3d-macos-arm64.dylib \
+              dist/libmtld3d-macos-arm64.dylib.sha256 \
+              --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" \
+              dist/libmtld3d-macos-arm64.dylib \
+              dist/libmtld3d-macos-arm64.dylib.sha256 \
+              --title "${RELEASE_TITLE}" \
+              --notes "${NOTES}"
+          fi
