@@ -398,8 +398,9 @@ does less than the build Wine loads:
   resource unshared and leaves the slot null.
 - The capture hotkey is not read, which is logged once.
 - App profiles match only by a Steam app id: a host has no PE version
-  resource and no PE header, so only the `csgo`, `left4dead` and `postal2`
-  profiles can match, `postal2` by its Steam identity alone.
+  resource and no PE header, so only the `csgo`, `dungeon-siege-2`,
+  `left4dead` and `postal2` profiles can match, `dungeon-siege-2` and
+  `postal2` by their Steam identity alone.
 - No adapter monitor, and a zero adapter LUID.
 - Four exported symbols, the three factories (`Direct3DCreate9`,
   `Direct3DCreate9Ex`, `Direct3DCreate8`) and
@@ -488,13 +489,15 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   so a caller polling before Present can make progress. No knob.
 - An EVENT query poll can answer completed at once instead of waiting for
   the GPU. `query.eventImmediate`, off by default.
-- Depth and stencil are discarded at every `Present` on a surface nothing
-  samples. D3D9 keeps them unless the game sets
-  `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` or creates the surface with
-  `Discard = TRUE`, and neither is consulted. Keeping them costs a store and
-  a load of the depth surface every frame on a tile-based GPU. A game that
-  tests against an earlier frame's depth or stencil without clearing reads
-  undefined values. No knob.
+- Depth is discarded at every `Present` on a surface nothing samples. D3D9
+  keeps it unless the game sets `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` or
+  creates the surface with `Discard = TRUE`. Keeping it costs a store and a
+  load of the depth surface every frame on a tile-based GPU. A game that
+  tests against an earlier frame's depth without clearing reads undefined
+  values. Stencil is not part of this divergence: a stencil plane written
+  since its surface was created (a stencil clear counts) is kept across
+  `Present`, and dropped only on a surface created with `Discard = TRUE` or
+  on the surface bound when a swap chain with the flag presents. No knob.
 - A partial `Lock` of a dynamic vertex buffer without
   `D3DLOCK_DISCARD` returns a pointer a queued draw may still read. Index
   buffers are not part of this divergence and keep D3D9's behaviour: such a
@@ -527,6 +530,11 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
 - The window procedure carrying cursor realization and the windowed
   auto-resize is the device window's, and follows a `Reset` that names another
   window; D3D9 subclasses the focus window instead. No knob.
+- A fullscreen cursor is the system cursor at every bitmap size, except while
+  the game hides the Win32 cursor and calls `SetCursorPosition`: the overlay
+  then draws it there and the pointer stays. The reference implementations
+  decide by size: 32x32 is the system cursor, hidden with the Win32 one, and
+  any other size is drawn into the frame. No knob.
 - A rejected `Reset` leaves render target 0 on the back buffer and the
   depth stencil on the implicit surface, as a successful one does, where
   the reference implementations leave both unbound; what D3D9 itself

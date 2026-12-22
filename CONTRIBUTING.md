@@ -33,14 +33,16 @@ Two commands, both green before you commit:
 
 - `make check` is `cargo fmt --check`, clippy with `nursery` and `pedantic`,
   `make audit`, the Makefile's own tests (`test-isolation` and
-  `test-e2e-discovery`), and `make doc`. Its clippy and doc legs include
-  `clippy-native-d3d` and `doc-native-d3d`, the native build. It also runs
-  the host (`clippy-host`) and i686 clippy legs again, and the host-native
-  unit tests that `make test` runs, on a `PERF=1` build (`clippy-perf` and
-  `test-unit-perf`), since no other gate compiles the perf telemetry or the
-  tests behind `cfg(perf_tracking)`. Only the check legs deny warnings, so a
-  plain `cargo clippy` in an editor reports without failing. Each audit
-  finding names the section of `docs/CONVENTIONS.md` behind it; read that
+  `test-e2e-discovery`), the present clock driver's (`test-clock-measure`),
+  the NotProton plugin's (`test-notproton`), and `make doc`. Its clippy and
+  doc legs include `clippy-native-d3d` and `doc-native-d3d`, the native
+  build. It also runs the host (`clippy-host`)
+  and i686 clippy legs again, and the host-native unit tests that `make test`
+  runs, on a `PERF=1` build (`clippy-perf` and `test-unit-perf`), since no
+  other gate compiles the perf telemetry or the tests behind
+  `cfg(perf_tracking)`. Only the check legs deny warnings, so a plain
+  `cargo clippy` in an editor reports without failing. Each audit finding
+  names the section of `docs/CONVENTIONS.md` behind it; read that
   section rather than pattern-matching your way past the grep.
 - `make test` is the host-native unit tests, `test-e2e-native-d3d` (the
   suite's macOS build against the native `libd3d9.dylib`, without Wine), and
@@ -662,8 +664,9 @@ Each of these rots silently when it is left for later:
   Bump the shader-cache schema for incompatible shader keys or pipeline-translation
   semantics, and the container version for binary-format changes. Programmable
   DXSO survives emitter changes; fixed-function entries rebuild on first use.
-- A new config key ships with its dispatch arm, its unit test, and its entry in
-  the `mtld3d.conf` sample with the default and a short why.
+- A new config key ships with its dispatch arm, its place in `KEYS`, its unit
+  test, and its entry in the `mtld3d.conf` sample with the default and a short
+  why. `KEYS` gives it its `MTLD3D_CONFIG_<KEY>` variable.
 - A new built-in app profile ships with the rationale for every key it sets as
   the comment on its entry in `windows/core/src/app_profile.rs` and a test that
   resolves it from each of its identities: the version strings the shipped
@@ -681,8 +684,9 @@ Each of these rots silently when it is left for later:
 
 The full set is in `docs/CONVENTIONS.md`. These are the ones a newcomer trips:
 
-- No new `MTLD3D_*` environment variable. A runtime knob is a `mtld3d.conf` key;
-  a diagnostic is a narrowed `mtld3d::*` log target consumed through `RUST_LOG`.
+- No new `MTLD3D_*` environment variable. A runtime knob is a `mtld3d.conf` key,
+  whose `MTLD3D_CONFIG_<KEY>` variable the parser derives from its name; a
+  diagnostic is a narrowed `mtld3d::*` log target consumed through `RUST_LOG`.
 - No fourth `#[allow]`. The tree carries exactly three, and complexity lints are
   never suppressed: introduce a parameter struct instead.
 - No silent failures. Every stub, fallback and catch-all arm logs once.
@@ -794,7 +798,8 @@ failure, is for a person to read, and the failed jobs are re-run by hand with
 ## What sends a pull request back
 
 - `make check` or `make test` is red, or the run was judged by the summary.
-- A new lint suppression, or a new environment variable.
+- A new lint suppression, or an environment variable other than the one a
+  config key derives.
 - A conformance regression with no re-recorded baseline and no rationale.
 - An end-to-end assertion deleted without saying which behaviour it contradicted.
 - A behaviour change that diverges from D3D9 without being written down as a
@@ -841,32 +846,33 @@ being true, edit the body rather than correcting it in a comment trail.
 
 ## Cutting a release
 
-A release is a `v*` tag, and pushing one is the whole trigger: CI drafts the
-release, attaches the two archives `make bundle` produces and the two `make
+A release is a lightweight `vX.Y.Z` tag on a commit of `main`, and pushing
+it is the whole trigger: no commit goes with it. CI drafts the release,
+attaches the three archives `make bundle` produces and the two `make
 bundle-native-d3d` produces, and leaves the body empty for the notes, which
 are written by hand. [`docs/BUILDING.md`](docs/BUILDING.md#release-bundle)
 says what each archive holds.
 
-The version lives in the `[workspace.package]` table of both `Cargo.toml`s and
-in the local-crate entries of both `Cargo.lock`s, so the bump is its own commit
-touching four files. Refresh each lock with `cargo metadata --format-version 1
---manifest-path <workspace>/Cargo.toml > /dev/null`, which rewrites the version
-lines without the dependency churn `cargo update` would bring, and check the bump
-before tagging with `make version-check TAG=vX.Y.Z`.
+The version lives only in the tag. The crates carry none, and every binary
+stamps `git describe --tags --always --match 'v[0-9]*'`, so a build at the
+tagged commit names the release. A build outside a git checkout stamps
+`unknown`, and `make bundle` and `make bundle-native-d3d` refuse it.
 
-Before the bump, measure the release against the previous one on a quiet
+Before the tag, measure the release against the previous one on a quiet
 machine with `make bench-ab BASE=<previous tag> BENCH_SET=full
 LOG_DIR=$PWD/.codex/evidence/bench-release/<version>`, which archives the runs
 and the report there. A regression it reports is fixed before the tag or named
 in the notes.
 
-Land that commit and wait for its run on `main` to go green. Then push the
-tag. The tag runs three jobs. The bundle jobs build the bundles, after the
-tag exists, because every binary stamps `git describe` and one built before
-the tag names the previous release, and each first refuses a tag whose
-version disagrees with either workspace. They run in parallel, each with one
-end-to-end leg against what it packs, four tests at a time as the e2e legs
-run:
+The commit to tag needs a run on `main` that is green or still running: the
+`release` job below waits up to 45 minutes for one that has not finished. It
+refuses a cancelled or failed run, so rerun such a run first (`gh run rerun
+<run-id>`). Then tag that commit and push the tag (`git tag vX.Y.Z
+<commit>`, `git push origin vX.Y.Z`). The tag runs three jobs. The bundle
+jobs build the bundles, after the tag exists, because every binary stamps
+`git describe` and one built before the tag names the previous release. They
+run in parallel, each with one end-to-end leg against what it packs, four
+tests at a time as the e2e legs run:
 
 - `release-native-d3d`: `make bundle-native-d3d`, then `make
   test-e2e-native-d3d PROD=1`, which links the dylib again, byte for byte
@@ -874,19 +880,20 @@ run:
 - `release-wine`: `make bundle`, then the i686 leg (`make -o windows-i686 -o
   unix-arm64 test-e2e-i686 PROD=1`), which installs the bundle's binaries
   without linking them again, and the job compares the installed files with
-  the bundle's `wine/` ones.
+  the bundle's `wine/` ones. Before the leg, `make test-notproton` checks the
+  packed NotProton plugin and, on a tag, updates an older install to it.
 
-Each hands its two archives on as an artifact. The last job, `release`,
+Each hands its archives on as an artifact. The last job, `release`,
 needs both: it refuses a commit with no green run on `main`, waiting for a
 run still going rather than rejecting it, and drafts the release with the
-four archives; it builds nothing. A red leg drafts nothing. Main's run tested
+five archives; it builds nothing. A red leg drafts nothing. Main's run tested
 the `release` profile; these legs are the only test of the files that ship.
 The ARM64X pair ships tested in the `release` profile only.
 
 A change to these jobs is run before it lands by dispatching `ci.yml` on its
 branch with `release_dry_run`: `gh workflow run ci.yml --ref <branch> -f
 release_dry_run=true`. That runs the three jobs and none of the matrix, and
-skips the version check, the wait for `main` and the draft.
+skips the wait for `main` and the draft.
 
 What is left is the notes and the publish. Group the points into sections rather
 than one flat list, give the two or three headline items a section each, and end

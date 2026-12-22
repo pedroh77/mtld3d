@@ -69,7 +69,7 @@ A key with no entries yet makes its leg's run report every failing site as
 new and fail, and the runner says so in one line naming the key and `make
 conformance-baseline`. The header's `Wine:` line is one for the file and
 names the build of the tests every section was recorded against,
-`wine-12.0-rc1-76-gaf7a71d352`: the version of the Wine the tests were built
+`wine-12.0-rc2-99-gba2c1c0c41e`: the version of the Wine the tests were built
 from, never of the Wine that runs them. The Makefile tells the runner that
 version (`--tests-wine-version`) from the first of these that answers:
 
@@ -185,7 +185,7 @@ redact it.
 The test binaries are the `{i386,x86_64}-windows/d3d9_test.exe` of the
 pinned Mach9 release (athei/mach9), under its `lib/wine/tests`, and every
 leg runs that one build: a site is named by its `file:line`, which moves
-between Wine versions (v0.7.0 ships Wine 12.0-rc1's tests), so one
+between Wine versions (v0.8.1 ships Wine 12.0-rc2's tests), so one
 classification list can only serve one build of the tests. `WINE_TESTS`
 names the directory. Unless it is given, the conformance targets run the
 tests of the release the Makefile pins (`WINE_RELEASE`), which `make
@@ -389,20 +389,32 @@ record. A knob, where one makes sense, is named with its default.
   turns it on for `gxFixLag`, which took 3.3.5a from 120 FPS to 77 with the
   same GPU time per frame; through 0.9.0 every EVENT poll answered at once
   on both clients. Knob: `query.eventImmediate`, default `false`.
-- **Depth and stencil are discarded at every `Present` on a surface nothing
-  samples.** D3D9 keeps a depth-stencil surface's contents across `Present`
+- **Depth is discarded at every `Present` on a surface nothing samples.**
+  D3D9 keeps a depth-stencil surface's contents across `Present`
   and leaves them undefined only when the game asks for it:
-  `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` on the implicit surface, or
-  `Discard = TRUE` passed to `CreateDepthStencilSurface`. We consult neither.
-  The last pass of a frame to use a depth surface stores nothing
-  (store-action Rule B) and the first pass of the next frame loads nothing
-  (Rule A), unless the surface is sampleable or has been bound as a texture.
-  Preserving depth costs a store and a load of every depth surface on every
-  frame of every game that clears it anyway, which is all tested ones.
-  Content that tests against depth or stencil from an earlier frame without
-  clearing reads undefined values. Sites: `z_range_test` and `texdepth_test`
-  below. No knob: the gates are compile-time constants in
-  `windows/core/src/passes.rs`.
+  `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` on the presenting swap chain, for
+  whichever surface is bound at that `Present`, or `Discard = TRUE` passed
+  to `CreateDepthStencilSurface`. For depth we
+  consult neither. The last pass of a frame to use a depth surface stores
+  no depth (store-action Rule B) and the first pass of the next frame loads
+  none (Rule A), unless the surface is sampleable or has been bound as a
+  texture. Preserving depth costs a store and a load of every depth surface
+  on every frame of every game that clears it anyway, which is all tested
+  ones. Content that tests against depth from an earlier frame without
+  clearing reads undefined values.
+  Stencil follows D3D9. A stencil plane written since its surface was
+  created is kept, and a stencil clear counts as a write, since content
+  draws a stencil mask once and tests against it in later frames. Keeping
+  it costs a stencil store at the end of each frame, plus a stencil load
+  and store on every pass after the last depth use that still has the depth
+  surface bound. The next frame's first stencil load stays too, unless that
+  frame opens with a stencil clear. A surface the game asked to discard (by
+  either of the two above) drops its stencil at `Present` and loads it as
+  undefined in the next frame. D3D9 also drops a surface the game switches
+  away from while the flag is set; that drop is not modelled, so such a
+  surface keeps its stencil. Sites: `z_range_test` and `texdepth_test`
+  below, and `d3d8/visual.c/z_range_test`. No knob: the gates are
+  compile-time constants in `windows/core/src/passes.rs`.
 - **A partial `Lock` of a dynamic vertex buffer without
   `D3DLOCK_DISCARD` returns a pointer into memory a queued draw may still
   read.** D3D9 keeps the game's writes from landing under a draw the GPU has
@@ -477,6 +489,19 @@ record. A knob, where one makes sense, is named with its default.
   presents into rather than on the one that holds focus. Sites: `test_wndproc`
   and `test_wndproc_windowed` for where the hook sits,
   `test_device_window_reset` for its following a retarget, all below. No knob.
+- **A hidden Win32 cursor, not the bitmap's size, has a fullscreen cursor drawn
+  apart from the pointer.** wined3d makes a 32x32 bitmap the thread's HCURSOR,
+  which a `ShowCursor` count below zero hides with it, and moves the pointer in
+  `SetCursorPosition`. Any other size it draws into the back buffer at the last
+  position passed, whatever the count, and leaves the pointer alone. The device
+  makes every size the thread's HCURSOR. While the count is below zero and the
+  D3D cursor is shown, a fullscreen `SetCursorPosition` has the overlay draw it
+  there instead, at every size, and leaves the pointer alone. That leaves a
+  32x32 cursor positioned under a hide shown where wined3d shows none, one of
+  another size hidden until the game positions it, and one of another size
+  moving the pointer while the Win32 cursor shows. The suite calls
+  `SetCursorPosition` only on a windowed device (`test_cursor_pos`), so no site
+  observes any of them. No knob.
 - **A rejected `Reset` leaves render target 0 on the back buffer and the
   depth stencil on the implicit surface.** Like a successful one it releases
   every binding and returns every state to its default before it fails, and
@@ -1173,7 +1198,7 @@ they disagree. When a re-baseline adds or removes sites, update the matching
 cluster block (and its rationale) in the same commit.
 
 Line numbers refer to the build of the tests the baseline header names,
-Wine 12.0-rc1's (`wine-12.0-rc1-76-gaf7a71d352`, v0.7.0's), including the
+Wine 12.0-rc2's (`wine-12.0-rc2-99-gba2c1c0c41e`, v0.8.1's), including the
 dated notes below, which were renumbered from Wine 11.0's, then Wine
 11.19's, Wine 11.20's and Wine 11.21's lines with the rest; a note's
 "from <line> to <line>" pair keeps the lines of the two builds it compares.
@@ -1198,8 +1223,24 @@ Current classifications, counted from the `Sites:` tokens below: 0 `real`,
 sites in all.
 The 2026-07-20 audit recorded every subtest-leg of Wine 11.0's tests
 `crash=0`; on Wine 11.19's tests some record `crash=1`, as the
-2026-10-18 note below says, and Wine 11.20's, 11.21's and 12.0-rc1's tests
-keep them.
+2026-10-18 note below says, and Wine 11.20's, 11.21's, 12.0-rc1's and
+12.0-rc2's tests keep them.
+(v0.8.1 carries the same Wine as v0.8.0, `wine-12.0-rc2-99-gba2c1c0c41e`,
+so its tests come from the same source, the header stays and no `Sites:`
+token moves. The four keys were recorded again on an Apple Silicon machine
+under v0.8.1's own Wine with its test binaries, with no new site on any key.
+The flaky and ceiling pins kept their values: test_wndproc 4471 and 4476 and
+test_cursor_clipping 14946 read 0 on every key, and test_fetch4 15786 read
+3, all tolerated. Every other site read its old count on every key.)
+(The header moved from `wine-12.0-rc1-76-gaf7a71d352`, v0.7.0's, to
+`wine-12.0-rc2-99-gba2c1c0c41e`, v0.8.0's. Every site of every key carried
+over on its old line, with no new site on any key, so no `Sites:` token
+moves. Recorded locally on an Apple Silicon machine under v0.8.0's own Wine
+with its test binaries, on the four keys and with `d3d8.dll` loading from
+the `d3d8` family's mtld3d tree on `i686`, as before. The flaky and ceiling
+pins kept their values: test_wndproc 4471 and 4476 and
+test_cursor_clipping 14946 read 0 on every key, and test_fetch4 15786 read
+3, all tolerated. Every other site read its old count on every key.)
 (The header moved from `wine-12.0-rc1-67-g3fa2e261af`, v0.6.0's, to
 `wine-12.0-rc1-76-gaf7a71d352`, v0.7.0's. `dlls/d3d9/tests` is the same in
 both, and `dlls/d3d8/tests` only gains a generated block of test-selection
@@ -1358,12 +1399,13 @@ pin). Every other tag is documentation, so a correction between `real`,
 
 A fullscreen device takes the window borderless at the mode's size, sets the
 display mode the app asked for through user32, as native does, and covers
-the monitor in that mode. The
-mode-set is meant to stay virtual: with Wine's `EmulateModeset` on (the
-harness pins it, and so does the launcher) win32u leaves the physical display
-alone, answers the desktop mode, `GetSystemMetrics`, `GetMonitorInfo`, the
-client rect and every mouse coordinate in the mode, and scales the window
-onto the physical monitor; without it the mac driver would hand the change to
+the monitor in that mode. The mode-set is meant to stay virtual: with Wine's
+`EmulateModeset` on (compatdb's built-in `emulate_modeset` rule sets it in
+every process from Mach9 v0.8.0 on, which the harness requires, and the
+launcher sets it) win32u leaves the physical display alone, answers the
+desktop mode, `GetSystemMetrics`, `GetMonitorInfo`, the client rect and
+every mouse coordinate in the mode, and scales the window onto the physical
+monitor; without it the mac driver would hand the change to
 `CGDisplaySetDisplayMode` and switch the whole desktop. Before the mode-set
 the device activates the focus window, as native does, which raises it to the
 top of the windows that are not topmost (test_wndproc 4203). It never makes
@@ -1404,20 +1446,21 @@ such a request, which is the one `expected` site left in this area.
 
 The focus half follows native too: `WM_ACTIVATEAPP FALSE` puts the registry
 mode back and `WM_ACTIVATEAPP TRUE` sets the mode and re-covers the monitor
-again; the window is never minimised and the device is never lost. The
-harness pins emulated mode switching and Retina mode so window-management
-assertions use a stable physical-pixel coordinate space.
+again; the window is never minimised and the device is never lost.
+Window-management assertions rely on two settings for a stable
+physical-pixel coordinate space: emulated mode switching, from compatdb's
+built-in rule above, and Retina mode, which the harness pins.
 
-Both pins are registry values, and a wineserver session enumerates the display
-once, when its desktop starts, and serves that geometry to every process in it
-afterwards. A pin therefore only takes effect in a session that started after
-it was written, and the session that creates a prefix predates them by
-construction, so `configure-test-prefix` ends that session once the keys are
-in. Without it the first leg in a fresh prefix runs against monitor geometry
-in the point space: `test_window_position` 15081 and `test_reset_fullscreen`
-4899 fail outright, and the desktop-mode `ceiling` sites read 0 because the
-mode change the test asks for is accepted, exactly as on the CI runner's
-virtual display.
+The Retina pin is a registry value, and a wineserver session enumerates the
+display once, when its desktop starts, and serves that geometry to every
+process in it afterwards. The pin therefore only takes effect in a session
+that started after it was written, and the session that creates a prefix
+predates it by construction, so `configure-test-prefix` ends that session
+once the keys are in. Without it the first leg in a fresh prefix runs
+against monitor geometry in the point space: `test_window_position` 15081
+and `test_reset_fullscreen` 4899 fail outright, and the desktop-mode
+`ceiling` sites read 0 because the mode change the test asks for is
+accepted, exactly as on the CI runner's virtual display.
 
 Two refinements landed 2026-08 after the CI runner exposed them (its virtual
 display accepts the mode changes this machine's macdrv rejects, so the tests

@@ -13,6 +13,8 @@
 
 use std::{
     collections::BTreeSet,
+    env,
+    ffi::OsString,
     fmt::Write as _,
     fs,
     io::{BufRead, BufReader, Read},
@@ -341,6 +343,8 @@ pub fn run_subtest(
         .raw_dir
         .as_deref()
         .map(|dir| RawTarget::new(dir, leg, subtest, attempt));
+    let mut command = Command::new(&launch.wine);
+    remove_option_variables(&mut command, env::vars_os().map(|(name, _)| name));
     // Metal API validation is left ON (`nslog` mode) so every conformance run
     // surfaces Metal misuse (format/attachment/binding mismatches, oversized
     // inline binds, …). `nslog` *logs* validation failures to stderr instead of
@@ -354,7 +358,7 @@ pub fn run_subtest(
     // shader that stops reading a slot), all deduplicated to a handful of
     // lines that read exactly like the error lines and bury them. Only errors
     // are reported, so a new validation line means a new misuse.
-    let mut child = Command::new(&launch.wine)
+    let mut child = command
         .arg(exe)
         .arg(subtest.arg())
         .env("MTL_DEBUG_LAYER", "1")
@@ -937,6 +941,11 @@ fn sample_wineserver(exe: &Path, prefix: &Path, deadline: Instant) -> String {
 /// of what it serves (see [`server_dir_for`]). Both tools run until `deadline`
 /// at the latest.
 ///
+/// The binary counts by the path it was named by and by the path that resolves
+/// to: the loader starts a server from beside its own libraries, whose path it
+/// resolves, so in a tree whose `bin` is a link, as in Mach9's `wine.app`
+/// layout, that server runs under the link's target.
+///
 /// # Errors
 ///
 /// Returns why no server was found: the prefix could not be read, `ps` could
@@ -944,7 +953,9 @@ fn sample_wineserver(exe: &Path, prefix: &Path, deadline: Instant) -> String {
 fn find_wineserver(exe: &Path, prefix: &Path, deadline: Instant) -> Result<u32, String> {
     let dir = server_dir_name(prefix)?;
     let table = process_table(deadline)?;
-    wineserver_pids(&table, exe)
+    let resolved = fs::canonicalize(exe).ok();
+    let exes: Vec<&Path> = std::iter::once(exe).chain(resolved.as_deref()).collect();
+    wineserver_pids(&table, &exes)
         .into_iter()
         .find(|&pid| serves_server_dir(pid, &dir, deadline))
         .ok_or_else(|| {
@@ -973,13 +984,13 @@ fn process_table(deadline: Instant) -> Result<String, String> {
     }
 }
 
-/// The pids in a `ps -Ao pid=,comm=` table whose executable is exactly `exe`.
-fn wineserver_pids(table: &str, exe: &Path) -> Vec<u32> {
+/// The pids in a `ps -Ao pid=,comm=` table whose executable is exactly one of `exes`.
+fn wineserver_pids(table: &str, exes: &[&Path]) -> Vec<u32> {
     table
         .lines()
         .filter_map(|line| {
             let (pid, command) = line.trim_start().split_once(' ')?;
-            if Path::new(command.trim()) == exe {
+            if exes.contains(&Path::new(command.trim())) {
                 pid.parse().ok()
             } else {
                 None
@@ -1378,6 +1389,19 @@ fn exit_trailer(status: ExitStatus) -> String {
         (Some(code), _) => format!("[conformance] subtest exited: code {code}"),
         (None, Some(signal)) => format!("[conformance] subtest exited: signal {signal}"),
         (None, None) => "[conformance] subtest exited: unknown status".to_owned(),
+    }
+}
+
+/// Keep the `MTLD3D_CONFIG_<KEY>` variables among `inherited` out of `command`'s environment.
+///
+/// Each sets one option below `MTLD3D_CONFIG`, so one that [`config_entries`]
+/// does not name would reach the subtest from the caller's shell and change
+/// what a baseline records.
+fn remove_option_variables(command: &mut Command, inherited: impl IntoIterator<Item = OsString>) {
+    for name in inherited {
+        if name.as_encoded_bytes().starts_with(b"MTLD3D_CONFIG_") {
+            command.env_remove(name);
+        }
     }
 }
 

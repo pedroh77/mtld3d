@@ -663,6 +663,16 @@ impl Attachment {
         PresentClock::from_bits(self.present_clock_bits.load(Ordering::Relaxed))
     }
 
+    /// The display's precise rate in micro-hertz, `0` while unknown.
+    ///
+    /// Held whether or not the window has a clock, where
+    /// [`Self::present_clock`] answers `None`.
+    #[must_use]
+    pub fn display_rate(&self) -> u32 {
+        let bits = self.present_clock_bits.load(Ordering::Relaxed);
+        u32::try_from(bits & u64::from(u32::MAX)).expect("masked to u32::MAX")
+    }
+
     /// Set the clock's rate in micro-hertz, `0` for none, and keep the display's rate.
     pub fn set_clock_rate(&self, rate_micro_hz: u32) {
         self.update_clock(|_, display| (rate_micro_hz, display));
@@ -1062,8 +1072,8 @@ pub fn live() -> Vec<Arc<Attachment>> {
 ///
 /// The marker is the caller's proof that it is on the main thread, where it
 /// goes on to walk the view; the registry only answers whether the record is
-/// still live. This and [`retain_layer`] are the only places a view or a
-/// layer is resurrected from the address a record holds.
+/// still live. This, [`retain_layer`] and [`retain_live_layers`] are the only
+/// places a view or a layer is resurrected from the address a record holds.
 pub fn retain_view(
     att: &Arc<Attachment>,
     _mtm: MainThreadMarker,
@@ -1097,6 +1107,23 @@ pub fn retain_layer(
     // under the same lock before releasing that view, so the address names a
     // live layer here.
     unsafe { Retained::retain(att.layer as *mut objc2_quartz_core::CAMetalLayer) }
+}
+
+/// Retain the `CAMetalLayer` of every live record, on any thread.
+///
+/// For dyld's callback on a library load (`steam_overlay`), which runs on the
+/// thread that loads the library and cannot reach the main thread. It takes
+/// no marker because it changes only which `colorspace` getter a layer has;
+/// a caller that reads or configures a layer goes through [`retain_layer`].
+pub fn retain_live_layers() -> Vec<Retained<objc2_quartz_core::CAMetalLayer>> {
+    lock()
+        .values()
+        .filter_map(|att| {
+            // SAFETY: as in `retain_layer`: every record in the locked map is
+            // live, so its address names a live layer, which this retains.
+            unsafe { Retained::retain(att.layer as *mut objc2_quartz_core::CAMetalLayer) }
+        })
+        .collect()
 }
 
 /// Publish a backing scale into the record's PE-side sink, while the record is live.

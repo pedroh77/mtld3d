@@ -42,10 +42,26 @@ A target that builds, lints or documents for a PE target first checks that
 the Wine holds what it needs and stops naming what is missing; a runtime-only
 Wine is refused.
 
+The targets that run Wine in a test prefix (`make test`, its e2e legs, the
+conformance legs, the benchmarks and `clock-measure`) also refuse a Wine
+before Mach9 v0.8.0, with one line naming the tree, before anything is built
+or cloned: the Makefile checks while it parses, so a dry run (`make -n`)
+stops there too. This check runs only in the top-level make (`MAKELEVEL` 0);
+a make started by another make is refused later by `configure-test-prefix`,
+after its build. A `WINE_SDK` that is missing or incomplete is named by the
+check above instead. These targets rely on compatdb's built-in
+`emulate_modeset` rule to keep their mode-sets off the display, and the
+Makefile tells such a Wine by whether its `lib/wine/aarch64-unix/compatdb.so`
+knows that key. Mach9 v0.7.0 does not, and CrossOver's Wine has no
+compatdb.so; running mtld3d under CrossOver Preview as `INSTALL.md` describes
+is not affected.
+
 No Wine has to be installed for this: `WINE_SDK` defaults to the arm64 Wine
 of the Mach9 release the Makefile pins (`WINE_RELEASE`). When it is unset or
-empty and the make needs it, the Makefile downloads that release's asset with
-`curl`, before it reads anything else, and unpacks its `wine/` into
+empty and the make needs it, the Makefile downloads that release's
+`wine-<tag>-macos-arm64-dev.tar.xz`, the asset that carries the link archives
+and the tests beside the runtime, with `curl`, before it reads anything else,
+and unpacks its `wine/` into
 `mtld3d-mach9/<tag>` in the directory the repository's worktrees share
 (`git rev-parse --git-common-dir`), where git does not see it and `make
 clean` does not remove it. That happens once per tag: the first fetch prints
@@ -76,7 +92,7 @@ The versions CI pins (the stable Rust toolchain, nextest and llvm-mingw) are
 in the `env` block of [`ci.yml`](../.github/workflows/ci.yml). The nightly
 that runs rustfmt (`RUST_NIGHTLY`) and the Mach9 release whose arm64 Wine
 xcode-27 runs and whose tests every conformance leg runs (`WINE_RELEASE`,
-v0.7.0, which needs macOS 27) are pinned in the Makefile for local runs and
+v0.8.1, which needs macOS 27) are pinned in the Makefile for local runs and
 CI alike, and the macOS deployment target, 26.0, is in
 [`unix/.cargo/config.toml`](../unix/.cargo/config.toml). Users need macOS
 26.4 or later, the floor of Mach9 v0.4.0 and CrossOver Preview. The native
@@ -161,7 +177,10 @@ own d3d9 for that tree. The build goes into the Wine's mtld3d subtree
 `WINE_SDK` unset, the Wine it names is the fetched release tree
 ([Prerequisites](#prerequisites)), which no game runs from: a game's Wine
 gets the build only when `WINE_INSTALL_DIR` names it. The install leaves that
-tree's tests and tools as they are, so it is never fetched again.
+tree's tests and tools as they are, so it is never fetched again. In a Mach9
+tree from v0.8.0 on, `lib` leads into `wine.app`, so the install breaks that
+bundle's seal; Wine still starts, since the kernel checks the signature of
+each Mach-O file, not the bundle's.
 
 The i686 build's `d3d8.dll` goes where the Wine keeps Direct3D 8. A Mach9
 from v0.7.0 on has the `d3d8` family, `lib/wine/d3d8`, with a tree per
@@ -216,6 +235,17 @@ the hosted runners, a texture opened over a shared texture's Mach port can
 come back over other, zeroed storage while another process opens and
 releases shared textures.
 
+Each workspace's `.config/nextest.toml` also sets a per-test limit, so a
+plain `cargo nextest run` gets it as well as `make test-unit`. A test still
+running after 60 s prints a `SLOW` line. At 180 s nextest prints
+`TERMINATING` and sends SIGTERM to the test's process group, then SIGKILL
+after the default 10 s grace period if it is still running, so a test that
+ignores SIGTERM ends at about 190 s. It then prints `TIMEOUT` with the test's
+name and counts it as failed. The run starts no new tests, lets the running
+ones finish and fails, so a test that never returns ends the leg within
+minutes instead of at the CI job's time limit. The slowest unit test takes a
+few seconds on a hosted runner.
+
 `make test` runs the end-to-end suite four times: once against the native
 build, without Wine (`test-e2e-native-d3d`, below), and three times under
 `WINE_SDK`, each leg named after its test binaries. `test-e2e-i686`
@@ -235,7 +265,8 @@ llvm-mingw's CRT.
 
 The D3D8 tests of the 32-bit legs, and the d3d8 subtests of the i686
 conformance leg, need a `WINE_SDK` with the `d3d8` family and its mtld3d
-tree, Mach9 v0.7.0 or later ([Install](#install)). Under any other the
+tree ([Install](#install)), which every Mach9 the legs accept (v0.8.0 or
+later, [Prerequisites](#prerequisites)) has. In a tree without it the
 install leaves `d3d8.dll` out, and those tests fail, the end-to-end ones with
 `this is not the layer's d3d8.dll`.
 
@@ -398,10 +429,11 @@ naming it when it is unset or points at the wrong thing.
 - `WINE_SDK` is read by every target but those that read nothing in it
   (`WINE_FREE_GOALS` in the Makefile): the native build's five,
   `native-d3d`, `clippy-native-d3d`, `doc-native-d3d`, `test-e2e-native-d3d`
-  and `bundle-native-d3d`, and `fmt`, `fmt-check`, `audit`, `version-check`,
-  `clean`, `clean-isolated`, `clean-isolated-orphans`, `clean-bench-ab`,
+  and `bundle-native-d3d`, and `fmt`, `fmt-check`, `audit`, `clean`,
+  `clean-isolated`, `clean-isolated-orphans`, `clean-bench-ab`,
   `upgrade`, `upgrade-incompat`, `setup` and its `setup-*` pieces, `fetch`,
-  `test-isolation` and `test-e2e-discovery`. A make naming only those runs
+  `test-isolation`, `test-e2e-discovery`, `test-clock-measure`,
+  `test-notproton` and `clock-measure-report`. A make naming only those runs
   with it unset and fetches nothing; a make naming any other goal, or none,
   takes the fetched tree when it is unset, and under CI stops
   ([Prerequisites](#prerequisites)). The PE builds, lints and docs take
@@ -463,11 +495,125 @@ production profile, and `bench-ab` adds the perf telemetry.
 [`CONTRIBUTING.md`](../CONTRIBUTING.md#benchmarks) explains how to run them
 and how to read the results.
 
+## Present clock
+
+`make clock-measure` measures the opt-in present clock (`present.clock`) on
+the screen: how long a clocked frame takes from its tick to the display, and
+how many frames the clock drops or the display repeats. `make
+clock-measure-ab BASE=<ref>` measures `BASE` and this checkout the same way,
+in one Wine tree as `bench-ab` does, the leg that goes first alternating from
+case to case. This is how a change to the clock or the presenter is compared
+against main:
+
+```sh
+make clock-measure ISOLATED=1           # the default cases, this checkout
+make clock-measure-ab BASE=origin/main  # this checkout against main
+make clock-measure-ab BASE=origin/main \
+    CLOCK_CASES='full_120hz long_120hz' CLOCK_ROUNDS=2
+make clock-measure-report CLOCK_DIR=<run directory>  # the table again
+```
+
+Each case is one run of the probe `windows/tests/examples/clock_measure.rs`:
+a visible window, fullscreen or windowed, presenting under one
+`present.clock` rate for a 15 s warm-up and then a measured span. `CASES` in
+that file lists the cases; a name says the mode and the rate
+(`full_59_94hz` is fullscreen at 59.94 Hz). A one-minute case takes about
+90 s with the Wine session's start and the wait for an idle machine, and
+`long_120hz` about 3.5 minutes, so the default cases take about 14 minutes
+a leg: `clock-measure-ab` runs about 28 minutes after its two production
+builds. The run's directory, under `.codex/evidence/clock-measure` in the
+main checkout, holds a directory per run with the layer's log and
+`summary.txt`, and `report.md` with one row per run:
+
+| Column | What it is |
+| --- | --- |
+| panel Hz | the display's rate at the first measured frame, from the last `display at <N> Hz` log line before it |
+| Present ppm | how far the rate `Present` returned at lies from the clock's rate |
+| frames not shown/min | clocked frames the display never showed, by outcome: each `drop-*` outcome the layer traced, `shown-unpresented` (shown, no `presented:` line), `released-only` (released, no outcome) |
+| empty refreshes/min | refreshes that showed no new frame; only for a clock at or above the panel's rate |
+| off-pattern/min | screen intervals other than the one or two refresh counts the clock's period lies between |
+| tick-to-screen ms | p50, p99 and max of a frame's display time less its clock tick |
+| display events | intervals of 1.5 frames or more, warm-up included; per event, whether tick-to-screen came back to within 1 ms of its level before it, and how long that took |
+| errors | why a run does not count (below) |
+
+A clock below the panel's rate should drop nothing and show each frame for
+one of the two whole refresh counts its period lies between; above it, the
+expected drops per minute are the difference of the two rates times 60.
+
+The measurement needs the screen to itself. A run counts only when:
+
+- the machine was idle before it: no process used more than a quarter of a
+  core over half a second, three samples in a row, within two minutes (a
+  timeout stops the batch);
+- the Wine window stayed frontmost. The driver keeps it there through
+  System Events, so the terminal running make needs the Automation
+  permission for System Events (System Settings, Privacy & Security,
+  Automation); without it the driver stops before the first case;
+- the layer it loaded carries its leg's stamp, every run of a leg loaded one
+  `mtld3d.so` image, and the two legs loaded two, except in an A/A run;
+- no Wine process crashed: its output (`wine.txt`) has no `Unhandled
+  exception` or `Unhandled page fault` line and no process named `winedbg`
+  or `winedbg.exe` ran when it ended. A crash also stops the batch;
+- the main display was back in the mode the batch started in within 10 s of
+  the run's Wine session ending, as CoreGraphics reports it (the report's
+  header names that mode). A display left in another mode also stops the
+  batch, since every later run would measure that mode. Under
+  `CLOCK_MODESET=1` so does a display whose mode CoreGraphics stopped
+  reporting; without it such a display counts as back. What `wineserver -k`
+  and `-w` said when they ended the session, and their exit codes, are in
+  the run's `wineserver.txt`;
+- under `CLOCK_MODESET=1`, compatdb said in `wine.txt` that it applied the
+  rule below: a line ending in `emulate_modeset = false, WINE_COMPATDB line
+  <n>`. The same line followed by `ntdll lacks set_compat_emulate_modeset,
+  ignored` does not count;
+- under `CLOCK_MODESET=1`, a case that asks for a rate (`mode Some(<hz>)` in
+  `meta.txt`) measured that mode: the rate in force at the first measured
+  frame lies at or above the requested whole rate and below the next one,
+  since Wine cuts a mode's rate to whole hertz both when it lists the mode
+  and when it matches a request (59 takes the 59.94 Hz mode), the display
+  logged no other rate before the last measured frame, and the layer did
+  not log that the mode set was refused (`user32 lists no such rate at this
+  size` or `ChangeDisplaySettingsW(...) failed`). The report checks these
+  against the logs again, `make clock-measure-report` included.
+
+The driver keeps the display awake (`caffeinate -d`) while it runs. On a
+MacBook with a ProMotion panel the display runs at 120 Hz and lowers its
+rate when frames come slower, so a clock below 120 Hz goes through that
+adaptive path and measures differently than on a fixed-rate external
+display; compare legs on the same display only.
+
+`CLOCK_MODESET=1` measures fixed display rates on such a panel, which lists
+fixed modes at 60, 59.94, 50 and 48 Hz. The test prefix keeps mode-sets
+virtual through compatdb's built-in `emulate_modeset` rule (Mach9 v0.8.0 and
+later), so a fullscreen case that asks for 60 Hz otherwise runs on the
+panel's 120 Hz. With `CLOCK_MODESET=1` the driver adds the rule
+`exe=*;emulate_modeset=false` after the `WINE_COMPATDB` rules of every Wine
+process it starts, and each run starts a Wine session of its own, so the
+session's desktop builds the display's own mode list and the mode-set
+switches the panel to the case's rate. The default cases are then the
+fixed-rate ones (`CLOCK_MODESET_CASES` in the Makefile): `full50_*`,
+`full59_*` and `full60_*` ask for 50, 59 (Wine's name for the 59.94 Hz mode)
+and 60 Hz, each with a clock at the rate and about a thousandth below and
+above it. The layer logs `display at <N> Hz` at attach and again whenever
+the display under the window changes its rate, the restore at device
+release included, so `panel Hz` shows the rate in force at the first
+measured frame: a mode set that took shows the rate it switched to, and one
+that did not take shows the panel's own rate and fails the run (above). A
+batch whose display mode CoreGraphics does not report at its start stops
+before the first run, since no run could be held to restoring it. `make
+test` keeps the built-in rule.
+
+```sh
+make clock-measure ISOLATED=1 CLOCK_MODESET=1
+make clock-measure-ab BASE=origin/main CLOCK_MODESET=1 CLOCK_CASES='full60_60hz full59_60hz'
+```
+
 ## Release bundle
 
-`make bundle` builds the production profile and packs two archives into
-`windows/target/`: `mtld3d.tar.xz`, the bundle users install, and
-`mtld3d-debug.tar.xz`, the symbols for the same binaries. The bundle carries
+`make bundle` builds the production profile and packs three archives into
+`windows/target/`: `mtld3d.tar.xz`, the bundle users install,
+`mtld3d-notproton.tar.xz`, the same binaries as a plugin for NotProton, and
+`mtld3d-debug.tar.xz`, the symbols for them. The bundle carries
 the i686 pair and the i686 `d3d8.dll` in `wine/i386-windows`, the ARM64X
 pair in `wine/aarch64-windows`, the arm64 `mtld3d.so` in `wine/aarch64-unix`,
 the unmarked `d3d9.dll` of both PE builds and the unmarked i686 `d3d8.dll`
@@ -477,6 +623,26 @@ After it, `make -o windows-i686 -o unix-arm64 test-e2e-i686 PROD=1` runs
 the i686 leg against the binaries it packed. The `-o` options keep make from
 building the i686 pair and `mtld3d.so` again, so the leg tests the files the
 bundle holds rather than a second build of them.
+
+`scripts/bundle-notproton.sh` packs the plugin out of the bundle's files and
+those of `notproton/`: the plugin and variant definitions NotProton reads,
+`update.sh`, which looks for a new release and installs it, and `window.js`,
+the window it does that in. The header of `update.sh` describes the layout. An
+update of an older release relies on it, so these stay as they are from
+release to release:
+
+- the archive's name, and its layout: everything of a version in
+  `mtld3d/<version>`, `mtld3d/current`, `plugins/mtld3d.conf`,
+  `variants/mtld3d.conf`, and `INSTALL.txt` for people who open the archive,
+  and no other file;
+- the files `release_is_whole` in `update.sh` asks for;
+- the `#@UPDATE@` line of `plugin.conf`;
+- the ids in brackets, by which NotProton keeps a game's settings and its
+  copy of the Wine files.
+
+`make test-notproton` runs the update script against a server on the loopback
+interface and a stand-in for the window, never against GitHub or an installed
+NotProton. `NOTPROTON_ARCHIVE=<archive>` checks that archive as well.
 
 `make bundle-native-d3d` builds the production `libd3d9.dylib` and packs the
 native build's pair into `windows/target/`, `mtld3d-native-d3d.tar.xz` and
@@ -493,8 +659,16 @@ cloned beside the test binary.
 CI's release jobs, on xcode-27, build the native pair and run that native
 leg in one job, and build the Wine bundle against the arm64 Wine and run the
 i686 leg against its binaries in another, in parallel. A last job drafts the
-release with the four archives only when both legs are green.
+release with the five archives only when both legs are green.
 
-`make version-check TAG=vX.Y.Z` checks that a tag agrees with the version
-both workspaces carry. The release procedure is in
+Every binary stamps the release it was built from, `git describe --tags
+--always --match 'v[0-9]*'` of the checkout (`v0.2.0` on a release tag,
+`v0.2.0-3-g119c0db` after it, and the bare short hash, such as `119c0db`, in
+a checkout with no such tag in reach, such as a shallow clone), and both
+bundle targets check that each binary they pack carries the stamp of this
+checkout. The release version lives only in the `vX.Y.Z` tag, so a build
+outside a git checkout, such as one from a `git archive` export, stamps
+`unknown`. `make bundle` and `make bundle-native-d3d` refuse an `unknown` or
+empty stamp while make reads the Makefile, before they build anything, and
+accept a bare hash. The release procedure is in
 [`CONTRIBUTING.md`](../CONTRIBUTING.md#cutting-a-release).

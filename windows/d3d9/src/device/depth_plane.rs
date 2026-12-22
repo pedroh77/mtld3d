@@ -31,7 +31,8 @@ use mtld3d_core::{
 use mtld3d_shared::{CreateDepthTextureParams, MetalHandle, mtl_handle::MTLTextureKind};
 
 use super::{
-    DepthBinding, DeviceFlags, DeviceInner, LOG_TARGET, ResolveDepthSurfaceOp, SnapshotDirty,
+    BindDepthOpFlags, DepthBinding, DeviceFlags, DeviceInner, LOG_TARGET, ResolveDepthSurfaceOp,
+    SnapshotDirty,
 };
 use crate::unix_call::unix_call;
 
@@ -125,7 +126,7 @@ impl DeviceInner {
         if self.frame_dump.active {
             self.frame_dump_event("depth plane: depth detached for non-depth pass");
         }
-        self.push_depth_binding_op(DepthBinding::None, false, false, 1);
+        self.push_depth_binding_op(DepthBinding::None, BindDepthOpFlags::empty(), 1);
     }
 
     /// Whether the bound targets are mixed, and then whether the depth surface has a stencil plane.
@@ -201,10 +202,12 @@ impl DeviceInner {
         if !skip_inbound {
             self.push_control(ResolveDepthSurfaceOp { transfer });
         }
+        // The temporary plane carries its contents back before Present.
+        let mut flags = BindDepthOpFlags::empty();
+        flags.set(BindDepthOpFlags::HAS_STENCIL, has_stencil);
         self.push_depth_binding_op(
             DepthBinding::Eager(plane, plane_grid.texture_size(), plane_grid.scale),
-            false,
-            has_stencil,
+            flags,
             1,
         );
     }
@@ -216,26 +219,30 @@ impl DeviceInner {
     /// and before every submission. The next draw re-reads its targets, so it
     /// opens a span again when its pass needs one.
     pub fn close_depth_span(&mut self) {
-        if let Some((transfer, surface)) = self.depth_plane.close() {
+        let surface = if let Some((transfer, surface)) = self.depth_plane.close() {
             if self.frame_dump.active {
                 self.frame_dump_event("depth plane: span closed");
             }
             self.push_control(ResolveDepthSurfaceOp { transfer });
-            let has_stencil = surface.has_stencil();
-            let sampleable = surface.is_sampleable();
-            // The binding `SetDepthStencilSurface` made for the surface, sampleable
-            // flag included.
-            self.push_depth_binding_op(surface.binding(), sampleable, has_stencil, 1);
-            self.mark_snapshot_dirty(SnapshotDirty::RT_DS);
+            surface
         } else if let Some(surface) = self.depth_plane.take_detached() {
             if self.frame_dump.active {
                 self.frame_dump_event("depth plane: depth reattached");
             }
-            let has_stencil = surface.has_stencil();
-            let sampleable = surface.is_sampleable();
-            self.push_depth_binding_op(surface.binding(), sampleable, has_stencil, 1);
-            self.mark_snapshot_dirty(SnapshotDirty::RT_DS);
-        }
+            surface
+        } else {
+            return;
+        };
+        // Restore all flags of the bound surface on both paths.
+        let mut flags = BindDepthOpFlags::empty();
+        flags.set(BindDepthOpFlags::HAS_STENCIL, surface.has_stencil());
+        flags.set(BindDepthOpFlags::SAMPLEABLE, surface.is_sampleable());
+        flags.set(
+            BindDepthOpFlags::DISCARD,
+            self.depth_stencil_created_with_discard(),
+        );
+        self.push_depth_binding_op(surface.binding(), flags, 1);
+        self.mark_snapshot_dirty(SnapshotDirty::RT_DS);
     }
 
     /// Close the open span and retire the plane, for `Reset` and the device's release.

@@ -102,6 +102,27 @@ fn a_frames_world_camera_rides_its_header_for_the_scene_hook() {
 }
 
 #[test]
+fn the_depth_stencil_discard_flag_crosses_with_the_frame() {
+    use crate::encoder_data::FrameDataFlags;
+
+    for discard in [false, true] {
+        let mut frame = frame();
+        frame.set_discard_depth_stencil(discard);
+        let recorder = FrameRecorder::new();
+        let mut metadata = MetadataStorage::new();
+        metadata.seal(&mut frame, &recorder).unwrap();
+        // SAFETY: frame and recorder retain the initialized header and its only optional payload.
+        let bytes = unsafe { metadata.as_bytes() };
+        // SAFETY: the retained frame contains the initialized canonical header.
+        let view = unsafe { FrameView::from_bytes(bytes) }.unwrap();
+        assert_eq!(
+            view.flags().contains(FrameDataFlags::DISCARD_DEPTH_STENCIL),
+            discard
+        );
+    }
+}
+
+#[test]
 fn warmup_capture_is_already_a_command_before_frame_sealing() {
     let mut frame = frame();
     frame.push_buffer_warmup(VbibWarmupEntry {

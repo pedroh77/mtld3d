@@ -68,7 +68,8 @@ and no game breaks, speed wins. Those trades are listed in
   does not delay the next present by a refresh as the hardware cursor does.
   Off by default, because its window takes the game window off the direct
   path to the display. It can be turned on whenever HDR output is active, or
-  always. Turned off, the game gets the hardware cursor.
+  always. Turned off, the game gets the hardware cursor, unless it is
+  fullscreen, hides the Windows cursor and still positions its own.
 - **Game profiles.** The few games that need settings of their own get a
   built-in profile.
 
@@ -81,10 +82,10 @@ yet, what never will be, and the divergences from D3D9 kept on purpose.
 - A Mac with Apple Silicon. On any other Metal device `CreateDevice` fails
   with `D3DERR_NOTAVAILABLE`.
 - macOS 26.4 or later, the oldest macOS Mach9 v0.4.0 and CrossOver Preview
-  run on. Mach9 v0.7.0, the release CI pins, needs macOS 27.
+  run on. Mach9 v0.8.1, the release CI pins, needs macOS 27.
 - An arm64 Wine, which runs x86 games through FEX and loads an ARM64X build
   of mtld3d into 64-bit games. The primary target is the Wine engine of
-  [Mach9](https://github.com/athei/mach9) v0.7.0, the release CI pins. An
+  [Mach9](https://github.com/athei/mach9) v0.8.1, the release CI pins. An
   arm64 bottle of CrossOver Preview also works. An x86_64 Wine cannot load
   mtld3d.
 - A 64-bit prefix or bottle. 32-bit games run in it through WoW64.
@@ -99,6 +100,11 @@ Preview. [`INSTALL.md`](INSTALL.md), also inside the bundle, has the steps
 for both.
 Its [Fullscreen](INSTALL.md#fullscreen) section shows how to keep a
 fullscreen game's mode change virtual.
+
+For Steam games under NotProton, `mtld3d-notproton.tar.xz` is a plugin that
+adds a switch and settings to the game's Compatibility page. HDR is off there
+until you turn it on. [`INSTALL.md`](INSTALL.md#notproton) has the command that
+installs it.
 
 ## Native library for recompiled games
 
@@ -116,15 +122,20 @@ a host loads and calls it and where it differs from Direct3D 9 on Windows.
 
 mtld3d reads `mtld3d.conf` from the directory of the game's `.exe` at every
 `Direct3DCreate9` and keeps it for that interface and its devices. A missing
-file means defaults. The `MTLD3D_CONFIG` environment variable takes the same
-entries, separated by semicolons.
+file means defaults. The environment sets the same options in two ways:
 
-Each option is resolved from four layers. A later layer wins, key by key:
+- One variable per option, `MTLD3D_CONFIG_` and the option's key in upper case
+  with its dots as underscores: `MTLD3D_CONFIG_COLOR_HDR_ENABLE=false`.
+- `MTLD3D_CONFIG`, which takes the entries of the file, separated by
+  semicolons: `MTLD3D_CONFIG="color.hdr.enable=false;present.maxFps=60"`.
+
+Each option is resolved from five layers. A later layer wins, key by key:
 
 1. The built-in default.
 2. The built-in profile for the running game, if there is one.
 3. `mtld3d.conf`.
-4. `MTLD3D_CONFIG`.
+4. The option's own `MTLD3D_CONFIG_<KEY>` variable.
+5. `MTLD3D_CONFIG`.
 
 A profile matches on the executable name plus the version resource its
 vendor linked in, or the Steam app id for an executable that carries no

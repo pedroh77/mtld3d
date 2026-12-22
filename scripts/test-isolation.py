@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 
@@ -41,7 +42,7 @@ OLD_VARIABLES = ("WINE_X86_64", "WINE_ARM64", "WINE_SDK_ARM64X", "EC", "ARM64")
 RELEASE_PINS = re.findall(r"^WINE_RELEASE := (\S+)$", MAKEFILE.read_text(), re.M)
 WINE_RELEASE = RELEASE_PINS[0] if len(RELEASE_PINS) == 1 else None
 ASSET_URL = (f"https://github.com/athei/mach9/releases/download/{WINE_RELEASE}/"
-             f"wine-{WINE_RELEASE}-macos-arm64.tar.xz")
+             f"wine-{WINE_RELEASE}-macos-arm64-dev.tar.xz")
 # The `lib/wine/tests` of a release, as complete as a conformance leg needs.
 TESTS = {"VERSION": "wine-11.21-54-g501796b0ed\n",
          "i386-windows/d3d9_test.exe": "i386",
@@ -53,6 +54,29 @@ TESTS = {"VERSION": "wine-11.21-54-g501796b0ed\n",
 RELEASE = {"bin/wine": "#!/bin/sh\n", "bin/wineserver": "#!/bin/sh\n", "bin/winebuild": "#!/bin/sh\n",
            "lib/wine/d3d9/mtld3d/i386-windows/marker": "mtld3d",
            **{f"lib/wine/tests/{name}": text for name, text in TESTS.items()}}
+# The keys among the strings of a compatdb.so: Mach9 v0.8.0 is the first to
+# name `emulate_modeset`, which the test legs need.
+COMPATDB_V070 = "\0dpi_aware\0gcmouse\0force_nx\0"
+COMPATDB_V080 = "\0dpi_aware\0gcmouse\0emulate_modeset\0force_nx\0"
+# Where a Mach9 tree from v0.8.0 on holds its files; the `bin`, `lib`, `share`
+# and `include` at its root are relative links into it.
+APP_SUPPORT = "wine.app/Contents/SharedSupport/wine"
+APP_LINKS = ("bin", "lib", "share", "include")
+
+
+def make_tree(root, files, app=False):
+    """A Wine tree at `root` holding `files`, the tools executable; with `app`, in the v0.8.0 layout."""
+    base = root / APP_SUPPORT if app else root
+    for name, text in files.items():
+        path = base / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755 if name.startswith("bin/") else 0o644)
+    if app:
+        for link in APP_LINKS:
+            (base / link).mkdir(parents=True, exist_ok=True)
+            (root / link).symlink_to(f"{APP_SUPPORT}/{link}")
+    return root
 
 # A fake PE image: the PE header at 0x40, as its offset at 0x3c says, with the
 # signature, the COFF machine, the PE32+ magic 24 bytes past the signature
@@ -262,9 +286,11 @@ class IsolationTests(MakeTestCase):
                 self.assertFalse((self.work / ".wine-isolated").exists())
 
     def test_bench_ab_refuses_isolation_before_cloning(self):
-        output = self.run_make("ISOLATED=1", "BASE=HEAD", "bench-ab", succeeds=False)
-        self.assertIn("run it without ISOLATED=1", output)
-        self.assertFalse((self.work / ".wine-isolated").exists())
+        for goal in ("bench-ab", "clock-measure-ab"):
+            with self.subTest(goal=goal):
+                output = self.run_make("ISOLATED=1", "BASE=HEAD", goal, succeeds=False)
+                self.assertIn(f"`make {goal}` sets up an isolated tree of its own", output)
+                self.assertFalse((self.work / ".wine-isolated").exists())
 
 
 class VariableTests(MakeTestCase):
@@ -327,7 +353,8 @@ class VariableTests(MakeTestCase):
                       ("native-d3d", "clippy-native-d3d", "doc-native-d3d"),
                       ("fmt-check",), ("clean",), ("audit",), ("clean-isolated",),
                       ("fmt", "clean", "clean-bench-ab"),
-                      ("fetch", "test-isolation", "test-e2e-discovery")):
+                      ("fetch", "test-isolation", "test-e2e-discovery"),
+                      ("clock-measure-report",)):
             with self.subTest(goals=goals):
                 output = self.run_make("-n", *goals)
                 self.assertNotIn("WINE_SDK is not set", output)
@@ -431,6 +458,8 @@ class VariableTests(MakeTestCase):
                     self.assertEqual(assignment in base, not one_wine, base)
 
     def test_a_benchmark_takes_the_i686_or_the_x86_64_leg(self):
+        # A WINE_SDK whose compatdb.so knows the rule, so the Wine check passes.
+        make_tree(Path(self.sources["WINE_SDK"]), {"lib/wine/aarch64-unix/compatdb.so": COMPATDB_V080})
         output = self.run_make("ARCH=arm64x", "BASE=HEAD", "bench-ab", succeeds=False)
         self.assertIn("ARCH=arm64x: a benchmark runs the i686 binary against the i686 build "
                       "(ARCH=i686) or the x86_64 binary against the ARM64X build (ARCH=x86_64)",
@@ -484,6 +513,9 @@ class FakeWineTestCase(MakeTestCase):
         for wine, files in ((self.arm64, self.SDK_FILES), (self.x86_64, self.X86_64_SDK_FILES)):
             for name in files:
                 (wine / name).touch()
+            # The key a Mach9 v0.8.0 compatdb names, which the test legs need.
+            if wine == self.arm64:
+                (wine / "lib/wine/aarch64-unix/compatdb.so").write_text(COMPATDB_V080)
             winebuild = wine / "bin/winebuild"
             winebuild.write_text(f"#!{sys.executable} -I\n{self.FAKE_WINEBUILD}")
             winebuild.chmod(0o755)
@@ -719,11 +751,37 @@ class LegTests(FakeWineTestCase):
                      f"DSYMUTIL={dsymutil}", f"DYLD_INFO={dyld_info}",
                      f"NATIVE_D3D_BUNDLE_OUT={main}", f"NATIVE_D3D_BUNDLE_STAGE={out}/main",
                      f"NATIVE_D3D_DEBUG_OUT={debug}", f"NATIVE_D3D_DEBUG_STAGE={out}/debug")
-        # A dylib built at another commit writes neither archive, and the
-        # archives of an earlier run are gone, so no stale pair is left to ship.
         out.mkdir()
         for old in (main, debug):
             old.write_text("an archive of an earlier run")
+        # A build outside a git checkout stamps `unknown`, which names no
+        # release, and an empty identity names none either: both bundle goals
+        # stop while the Makefile is read, before the default WINE_SDK is
+        # fetched and before any build, so no recipe stages, removes or packs
+        # anything.
+        wine = {"BUNDLE_OUT": out / "wine.tar.xz", "BUNDLE_STAGE": out / "wine",
+                "DEBUG_OUT": out / "wine-debug.tar.xz", "DEBUG_STAGE": out / "wine-debug"}
+        for old in (wine["BUNDLE_OUT"], wine["DEBUG_OUT"]):
+            old.write_text("an archive of an earlier run")
+        wine_arguments = tuple(f"{name}={path}" for name, path in wine.items())
+        dylib.write_text("a dylib stamped unknown")
+        sdk = self.environment.pop("WINE_SDK")
+        for goal in ("bundle", "bundle-native-d3d"):
+            for identity in ("unknown", ""):
+                with self.subTest(goal=goal, identity=identity):
+                    output = self.run_make(*arguments, *wine_arguments, f"BUILD_ID={identity}", goal,
+                                           succeeds=False)
+                    refusal = f"*** {goal}: the build identity is '{identity}';"
+                    self.assertEqual(len([line for line in output.splitlines() if refusal in line]), 1,
+                                     output)
+                    for old in (main, debug, wine["BUNDLE_OUT"], wine["DEBUG_OUT"]):
+                        self.assertEqual(old.read_text(), "an archive of an earlier run")
+                    for stage in (out / "main", out / "debug", wine["BUNDLE_STAGE"], wine["DEBUG_STAGE"]):
+                        self.assertFalse(stage.exists())
+                    self.assertFalse(self.downloads.exists())
+        self.environment["WINE_SDK"] = sdk
+        # A dylib built at another commit writes neither archive, and the
+        # archives of an earlier run are gone, so no stale pair is left to ship.
         dylib.write_text("a dylib stamped with another build")
         output = self.run_make(*arguments, "bundle-native-d3d", succeeds=False)
         self.assertEqual(len(self.printed(output, "bundle-native-d3d: libd3d9.dylib is not stamped "
@@ -860,6 +918,120 @@ class LegTests(FakeWineTestCase):
         self.assertLess(output.index("configure-test-prefix"), strip)
         self.assertLess(strip, output.index(f"mkdir -p '{tree}/layers/base/i386-windows'"))
         self.assertNotIn("configure-base.log", output)
+
+    def test_both_clock_measure_ab_legs_run_in_the_bench_ab_tree_built_without_perf(self):
+        # The tree and layer directories of `bench-ab`, each leg's build in
+        # the shipped profile without the perf summary, and the probe given
+        # each leg's directory and stamp.
+        output = self.dry_run(self.arm64, "BASE=HEAD", "clock-measure-ab")
+        tree = self.work / ".wine-isolated"
+        for leg in ("base", "cand"):
+            self.assertRegex(output, rf"--leg {leg} '[^']+' '{re.escape(str(tree))}/layers/{leg}'")
+            self.assertIn(f"mkdir -p '{tree}/layers/{leg}/i386-windows'", output)
+        self.assertIn(f"--wine '{tree}/sdk/bin/wine' --prefix '{tree}/prefix'", output)
+        builds = [line for line in output.splitlines() if "windows-i686 unix-arm64" in line]
+        self.assertTrue(builds)
+        for line in builds:
+            self.assertIn("PROD=1 PERF=0", line)
+        self.assertIn("--example clock_measure", output)
+
+    # Goals that run Wine in a test prefix, each with what it needs besides.
+    WINE_GOALS = (("test",), ("test-e2e-i686",), ("ISOLATED=1", "clock-measure"),
+                  ("conformance-i686",), ("BASE=HEAD", "bench-ab"))
+
+    def release_tree(self, name, compatdb, app=False):
+        # A Mach9 tree WINE_SDK_REQUIRE accepts, with the compatdb.so given.
+        files = {**RELEASE, **{file: "" for file in self.SDK_FILES},
+                 "lib/wine/aarch64-unix/compatdb.so": compatdb}
+        return make_tree(self.root / name, files, app=app)
+
+    def assert_refused_alone(self, output, message):
+        # Refused while the Makefile parses: the one line make stops with and
+        # no recipe line, so nothing built, cloned or added as a worktree, and
+        # no isolated or leg tree made.
+        lines = output.strip().splitlines()
+        self.assertEqual(len(lines), 1, output)
+        self.assertIn("*** ", lines[0])
+        self.assertIn(message, lines[0])
+        self.assertFalse((self.work / ".wine-isolated").exists(), output)
+
+    def test_the_wine_goals_refuse_a_wine_before_v080_before_anything_runs(self):
+        old = self.release_tree("v0.7.0", COMPATDB_V070)
+        for goals in self.WINE_GOALS:
+            with self.subTest(goals=goals):
+                output = self.run_make(f"WINE_SDK={old}", "-n", *goals, succeeds=False)
+                self.assert_refused_alone(output, f"{old} is no Mach9 v0.8.0 or later: it has no "
+                                                  "lib/wine/aarch64-unix/compatdb.so that knows the "
+                                                  "emulate_modeset rule")
+
+    def test_the_wine_goals_take_a_wine_from_v080_on(self):
+        new = self.release_tree("v0.8.0", COMPATDB_V080, app=True)
+        for goals in self.WINE_GOALS:
+            with self.subTest(goals=goals):
+                # The dry run succeeds; the recipe of `configure-test-prefix`
+                # holds the message's text, so it is the stop line that is checked.
+                self.assertNotIn("*** ", self.dry_run(new, *goals))
+
+    def test_a_build_alone_never_checks_the_wine_for_the_rule(self):
+        old = self.release_tree("v0.7.0", COMPATDB_V070)
+        for goal in ("windows-i686", "unix-arm64"):
+            with self.subTest(goal=goal):
+                self.assertNotIn("emulate_modeset", self.dry_run(old, goal))
+
+    def test_a_missing_wine_sdk_is_named_as_missing_not_as_too_old(self):
+        missing = self.root / "no-wine"
+        for goals in self.WINE_GOALS:
+            with self.subTest(goals=goals):
+                output = self.run_make(f"WINE_SDK={missing}", "-n", *goals, succeeds=False)
+                self.assert_refused_alone(output, f"WINE_SDK={missing} has no bin/wine; it names a "
+                                                  "wine-build arm64 Wine")
+                self.assertNotIn("is no Mach9", output)
+
+    def test_clock_modeset_runs_the_fixed_rate_cases_with_real_mode_sets(self):
+        output = self.dry_run(self.arm64, "BASE=HEAD", "CLOCK_MODESET=1", "clock-measure-ab")
+        [run] = [line for line in output.splitlines() if "clock-measure.py' run " in line]
+        self.assertIn(" --modeset", run)
+        self.assertIn("--cases 'full50_49_95hz full50_50hz full50_50_05hz full59_59_88hz full59_59_94hz "
+                      "full59_60hz full60_59_94hz full60_60hz full60_60_06hz'", run)
+        output = self.dry_run(self.arm64, "BASE=HEAD", "CLOCK_MODESET=1", "CLOCK_CASES=window_50hz",
+                              "clock-measure-ab")
+        [run] = [line for line in output.splitlines() if "clock-measure.py' run " in line]
+        self.assertIn("--cases 'window_50hz'", run)
+        self.assertIn(" --modeset", run)
+        output = self.dry_run(self.arm64, "BASE=HEAD", "clock-measure-ab")
+        [run] = [line for line in output.splitlines() if "clock-measure.py' run " in line]
+        self.assertNotIn("--modeset", run)
+        self.assertIn("--cases 'full_50hz ", run)
+        output = self.run_make(f"WINE_SDK={self.arm64}", "-n", "CLOCK_MODESET=yes", "clock-measure",
+                               succeeds=False)
+        self.assertIn("CLOCK_MODESET=yes: 1 runs the cases with real mode-sets", output)
+
+    def test_clock_measure_takes_the_i686_leg_and_the_ab_the_shipped_profile(self):
+        output = self.run_make("ARCH=x86_64", "clock-measure", succeeds=False)
+        self.assertIn("the present clock probe is the i686 program", output)
+        output = self.run_make("PERF=1", "BASE=HEAD", "clock-measure-ab", succeeds=False)
+        self.assertIn("builds both legs with PROD=1 and no perf summary", output)
+        output = self.run_make("clock-measure", "test", succeeds=False)
+        self.assertIn("`make clock-measure` runs alone", output)
+
+    def test_clock_measure_runs_only_in_an_isolated_prefix(self):
+        # Each run ends with `wineserver -k`, which would end every Wine
+        # process of a shared prefix.
+        output = self.run_make(f"WINE_SDK={self.arm64}", "-n", "clock-measure", succeeds=False)
+        self.assertIn("run it with ISOLATED=1", output)
+
+    def test_a_clock_measure_ab_base_without_the_clock_trace_is_refused(self):
+        # A commit of the empty tree, which no ref names: a BASE that has no
+        # presenter, so no `clock:` lines, whatever the depth of the clone.
+        git = dict(os.environ, GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                   GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.invalid")
+        tree = subprocess.run(["git", "mktree"], input="", cwd=MAKEFILE.parent, env=git, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        base = subprocess.run(["git", "commit-tree", tree, "-m", "no presenter"], cwd=MAKEFILE.parent,
+                              env=git, text=True, capture_output=True, check=True).stdout.strip()
+        output = self.run_make(f"WINE_SDK={self.arm64}", "-n", f"BASE={base}", "clock-measure-ab",
+                               succeeds=False)
+        self.assertIn("traces no `clock: seq= tick_us=` lines", output)
 
     def test_an_isolated_clone_of_another_wine_is_refused(self):
         clone = self.work / ".wine-isolated/sdk"
@@ -1078,6 +1250,75 @@ class WineReleaseFetchTests(MakeTestCase):
         record = (self.work / ".wine-isolated/sdk.source").read_text()
         self.assertTrue(record.startswith(f"{self.tree} "), record)
         self.assertEqual(self.fetched(), [ASSET_URL])
+
+
+class AppLayoutTests(MakeTestCase):
+    """A tree of the Mach9 v0.8.0 layout, whose top directories are links into `wine.app`."""
+
+    def setUp(self):
+        super().setUp()
+        self.environment.pop("CI", None)
+        self.wrapper.write_text(
+            self.wrapper.read_text()
+            + "complete:\n\t@if $(call wine_tree_complete,$(TREE)); then echo complete:yes; "
+              "else echo complete:no; fi\n"
+            + "clone:\n\t@$(call clone_tree,$(SRC),$(DST))\n"
+            + "clean-at:\n\t@$(call clean_isolated_at,$(ISO))\n")
+
+    def complete(self, tree):
+        output = self.run_make(f"TREE={tree}", "complete")
+        return [line for line in output.splitlines() if line.startswith("complete:")]
+
+    def assert_links(self, tree):
+        for link in APP_LINKS:
+            self.assertEqual(os.readlink(tree / link), f"{APP_SUPPORT}/{link}")
+
+    def test_the_fetch_keeps_it_and_takes_it_as_complete(self):
+        tree = make_tree(self.root / "app/wine", RELEASE, app=True)
+        with tarfile.open(self.asset, "w:xz") as archive:
+            archive.add(tree, arcname="wine")
+        self.run_make("wine-tests")
+        self.assertEqual(self.fetched(), [ASSET_URL])
+        self.assert_links(self.tree)
+        self.assertEqual((self.tree / "lib/wine/tests/VERSION").read_text(), TESTS["VERSION"])
+        self.assertEqual(self.complete(self.tree), ["complete:yes"])
+        (self.tree / f"{APP_SUPPORT}/bin/winebuild").unlink()
+        self.assertEqual(self.complete(self.tree), ["complete:no"])
+
+    def test_a_clone_keeps_the_links_and_they_resolve_inside_it(self):
+        source = make_tree(self.root / "source", RELEASE, app=True)
+        clone = self.root / "clones/sdk"
+        self.run_make(f"SRC={source}", f"DST={clone}", "clone")
+        self.assert_links(clone)
+        for name in ("bin/wine", "lib/wine/tests/VERSION"):
+            self.assertTrue((clone / name).resolve().is_relative_to(clone.resolve()), name)
+        self.assertEqual(self.complete(clone), ["complete:yes"])
+
+    def start_named(self, name):
+        # A process whose `comm` is `name`, which `ps -o comm=` reads from its
+        # argv[0], and whose image and cwd lie outside every isolated root, so
+        # only the match by `comm` can end it. A thread reaps it once it ends.
+        proc = subprocess.Popen([name, "60"], executable="/bin/sleep", cwd=self.root)
+        self.addCleanup(proc.kill)
+        threading.Thread(target=proc.wait, daemon=True).start()
+        return proc
+
+    def alive(self, proc):
+        try:
+            os.kill(proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def test_clean_isolated_at_ends_a_server_inside_wine_app_and_no_other(self):
+        iso = self.root / "checkout/.wine-isolated"
+        (iso / "sdk").mkdir(parents=True)
+        inside = self.start_named(f"{iso}/sdk/{APP_SUPPORT}/bin/wineserver")
+        elsewhere = self.start_named(f"{iso}/sdk/elsewhere/bin/wineserver")
+        self.run_make(f"ISO={iso}", "clean-at")
+        inside.wait(timeout=5)
+        self.assertTrue(self.alive(elsewhere))
+        self.assertFalse(iso.exists())
 
 
 class InstallLayoutTests(FakeWineTestCase):
@@ -1465,6 +1706,14 @@ class InstallLayoutTests(FakeWineTestCase):
         self.assertIn(f"--wine {root}/sdk/bin/wine", runs[0])
         self.assertIn(f"{self.stage}/tests/aarch64/e2e-fixture.exe", runs[0])
 
+    def test_a_leg_tree_refuses_an_old_wine_before_it_clones_it(self):
+        # A run, not a dry run: the parse-time check stops a Mach9 v0.7.0
+        # before the clone, the install and the prefix's boot.
+        (self.arm64 / "lib/wine/aarch64-unix/compatdb.so").write_text(COMPATDB_V070)
+        output = self.run_make(f"STAGE={self.stage}", "LEG_SUBMAKE=true", "test-e2e-arm64", succeeds=False)
+        self.assertIn(f"{self.arm64} is no Mach9 v0.8.0 or later", output)
+        self.assertFalse((self.work / ".wine-isolated/leg-arm64").exists())
+
     def test_the_staged_native_leg_runs_the_staged_binary_and_builds_nothing(self):
         # The staged macOS binary with the staged dylib beside it, through the
         # staged runner: no cargo, no Wine tree, the Wine legs' configuration
@@ -1476,8 +1725,10 @@ class InstallLayoutTests(FakeWineTestCase):
         runner = self.stage / "e2e/arm64/mtld3d-e2e"
         runner.parent.mkdir(parents=True)
         runner.write_text("#!/bin/sh\nprintf 'runner:%s\\n' \"$*\"\n"
-                          "printf 'config:%s\\n' \"$MTLD3D_CONFIG\"\n")
+                          "printf 'config:%s\\n' \"$MTLD3D_CONFIG\"\n"
+                          "printf 'option:[%s]\\n' \"$MTLD3D_CONFIG_RENDER_SCALE\"\n")
         runner.chmod(0o755)
+        self.environment["MTLD3D_CONFIG_RENDER_SCALE"] = "0.5"
         tools = self.root / "tools"
         tools.mkdir()
         cargo_ran = self.root / "cargo-ran"
@@ -1499,6 +1750,7 @@ class InstallLayoutTests(FakeWineTestCase):
                 self.assertIn(f"--jobs {jobs} ", runs[0])
                 self.assertIn(f"--log-dir {log_dir}", runs[0])
                 self.assertNotIn("--wine", runs[0])
+                self.assertEqual(self.printed(output, "option:"), ["option:[]"])
                 configs = self.printed(output, "config:")
                 self.assertEqual(len(configs), 1, output)
                 self.assertNotIn("presentOccluded", configs[0])
@@ -1521,10 +1773,6 @@ USER_REG = """WINE REGISTRY Version 2
 [Software\\\\Wine\\\\WineDbg] 1787047719
 #time=1dd2ef98a532d16
 "ShowCrashDialog"=dword:00000000
-
-[Software\\\\Wine\\\\X11 Driver] 1787051373
-#time=1dd2f020c8a89fc
-"EmulateModeset"="Y"
 """
 
 
@@ -1706,6 +1954,41 @@ class ConfigureTests(MakeTestCase):
     def test_a_prefix_whose_file_holds_the_keys_only_boots(self):
         self.assertEqual(self.configure_decision(False, USER_REG.format(retina="Y")),
                          ["sub-make configure-test-prefix-boot"])
+
+    def test_the_session_writes_no_emulate_modeset(self):
+        # compatdb's built-in rule keeps mode-sets virtual, so the session
+        # writes no registry value for it.
+        self.assertNotIn("/v EmulateModeset", self.run_make("-n", "configure-test-prefix-session"))
+
+    def configure(self, tree, succeeds):
+        # `configure-test-prefix` with the loader of `tree` and a sub-make
+        # that only says it ran.
+        return self.run_make(f"WINE_LOADER={tree}/bin/wine", "MAKE=echo sub-make", "configure-test-prefix",
+                             succeeds=succeeds)
+
+    def test_only_a_wine_from_mach9_v080_on_runs_the_test_legs(self):
+        # The capability decides: a compatdb.so that names emulate_modeset, in
+        # the v0.8.0 layout or the flat one. One without the key (Mach9 v0.7.0)
+        # and a Wine without compatdb.so (CrossOver's, whose path holds a
+        # space) are refused before the prefix is touched.
+        accepted = {"v0.8.0": (True, COMPATDB_V080), "flat": (False, COMPATDB_V080)}
+        for name, (app, compatdb) in accepted.items():
+            with self.subTest(tree=name):
+                tree = make_tree(self.root / name, {**RELEASE, "lib/wine/aarch64-unix/compatdb.so": compatdb},
+                                 app=app)
+                self.assertIn("sub-make configure-test-prefix-locked", self.configure(tree, True))
+        lock = Path(self.sources["WINEPREFIX"]) / ".mtld3d-configure.lock"
+        lock.unlink(missing_ok=True)
+        refused = {"v0.7.0": {**RELEASE, "lib/wine/aarch64-unix/compatdb.so": COMPATDB_V070},
+                   "CrossOver Preview.app/Contents/SharedSupport/CrossOver": {"bin/wine": "#!/bin/sh\n"}}
+        for name, files in refused.items():
+            with self.subTest(tree=name):
+                tree = make_tree(self.root / name, files)
+                output = self.configure(tree, False)
+                self.assertIn(f"{tree} is no Mach9 v0.8.0 or later: it has no lib/wine/aarch64-unix/compatdb.so "
+                              "that knows the emulate_modeset rule", output)
+                self.assertNotIn("sub-make configure-test-prefix-locked", output)
+                self.assertFalse(lock.exists())
 
     def test_a_prefix_missing_a_key_or_its_file_is_configured(self):
         self.assertEqual(self.configure_decision(False, USER_REG.format(retina="N")),

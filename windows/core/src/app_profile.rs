@@ -6,9 +6,9 @@
 //! those values for the executables of one game, its launcher included where
 //! the launcher loads D3D9 too, so the game runs correctly out of the box.
 //!
-//! A profile is the weakest configuration layer. `mtld3d.conf` and
-//! `MTLD3D_CONFIG` both beat it key by key, so a user can take one option back
-//! without losing the rest of the profile.
+//! A profile is the weakest configuration layer. `mtld3d.conf` and the
+//! environment variables all beat it key by key, so a user can take one option
+//! back without losing the rest of the profile.
 //!
 //! A profile is keyed by the executable's name and by facts about the process
 //! that only the game carries, not by a path, so it follows the game wherever
@@ -58,6 +58,27 @@ static PROFILES: &[AppProfile] = &[
         exes: &["csgo.exe"],
         identities: &[&[Pin::SteamApp(4_465_480)], &[Pin::SteamApp(730)]],
         settings: "adapter.spoof=amd;buffer.drawTimeUpload=true",
+    },
+    // Dungeon Siege II.
+    //
+    // Its `system_detail.gas` sets graphics defaults by the adapter's vendor
+    // id. Apple's falls to the unknown vendor, which turns on simple
+    // rendering, turns shaders and shadows off and marks the machine as below
+    // the minimum specification. NVIDIA's section does the reverse.
+    //
+    // The game is pinned on its version resource. The configuration tool's
+    // strings have not been read, so the Steam app id covers it.
+    AppProfile {
+        name: "dungeon-siege-2",
+        exes: &["DungeonSiege2.exe", "DS2VideoConfig.exe"],
+        identities: &[
+            &[
+                Pin::Company("Gas Powered Games"),
+                Pin::Product("Dungeon Siege II"),
+            ],
+            &[Pin::SteamApp(39_200)],
+        ],
+        settings: "adapter.spoof=nvidia",
     },
     // Fallout 3.
     //

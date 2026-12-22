@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.19.0-p5'
+        default: 'mtld3d-v0.20.0-p1'
       release_title:
         description: 'Optional GitHub Release title'
         required: false
@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p5
+  DEFAULT_RELEASE_TAG: mtld3d-v0.20.0-p1
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and MacBeth supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -86,7 +86,7 @@ jobs:
           TITLE: ${{ inputs.release_title }}
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          NOTES="Built from pedroh77/mtld3d@${SHORT_SHA} (${GITHUB_REF_NAME}): the MacBeth patch series (present/scene hooks, depth + scene-colour capture, MetalFX Temporal, scene-only CAS, VSync pacing margin) rebased onto upstream athei/mtld3d v0.19.0.
+          NOTES="Built from pedroh77/mtld3d@${SHORT_SHA} (${GITHUB_REF_NAME}): the MacBeth patch series (present/scene hooks, depth + scene-colour capture, MetalFX Temporal, scene-only CAS, VSync pacing margin) merged with upstream athei/mtld3d v0.20.0.
 
           SHA-256:
           \`\`\`
