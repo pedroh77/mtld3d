@@ -14,8 +14,9 @@ pub use imp::{
     caller_holds_loader_lock, capture_hotkey_pressed, client_size, create_shared_resource,
     create_surface_dc, current_display_mode, destroy_surface_dc, dispatch_unix_call,
     enumerate_display_modes, exclusive_fullscreen, free_space, is_device_window, is_maximized,
-    lock_pages, main_image_stamp, main_image_version_blob, note_create_device, primary_monitor,
-    release_logger, shared_resource_runtime_data, surface_dcs, unix_path, warn_if_dpi_scaled,
+    lock_pages, main_image_stamp, main_image_version_blob, note_create_device, packed_heap,
+    primary_monitor, release_logger, shared_resource_runtime_data, surface_dcs, unix_path,
+    warn_if_dpi_scaled,
 };
 
 /// What the system realizes of the device's cursor.
@@ -81,6 +82,8 @@ pub mod cursor {
         fn attach(&self, dev_ptr: *mut DeviceInner, scale: u32, view: MetalHandle<NSViewKind>);
         /// Stop following the window's events for `dev_ptr`.
         fn detach(&self, dev_ptr: *mut DeviceInner);
+        /// Leave the window's events to any other device on it.
+        fn yield_window(&self, dev_ptr: *mut DeviceInner);
         /// Destroy every image this device built.
         fn destroy_images(&mut self, keep_hidden: bool);
         /// `SetCursorPosition`: move the pointer to `(x, y)`.

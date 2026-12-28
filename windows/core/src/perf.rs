@@ -989,7 +989,7 @@ struct FrameCounters {
     /// excluded: handing those back in place is the specified behaviour.
     /// So are index buffers, which keep the specified behaviour here.
     vbib_write_in_place_contended: u32,
-    /// VB/IB rename allocs that found retained bytes at the cap.
+    /// VB/IB rename and upload allocs and buffer creates that found retained bytes at the cap.
     ///
     /// Each one paid a cheap `DrainRetiredNow` round-trip before
     /// allocating.
@@ -1102,7 +1102,7 @@ struct FrameCounters {
     pagebox_free_bytes: u64,
     /// Padded bytes behind `pool_recycled`.
     pool_recycled_bytes: u64,
-    /// Padded bytes parked in `d3d9.dll`'s page-box pool at the drain, both lanes.
+    /// Padded bytes parked in `d3d9.dll`'s page-box pool at the drain, every lane.
     pool_parked_bytes: u64,
     /// `PageBox` allocations `d3d9.dll` made since the previous drain, as `pagebox_alloc_bytes`.
     pagebox_allocs: u32,
@@ -6070,7 +6070,7 @@ impl<'a> Summary<'a> {
                 "peak/frame submit={pk}",
                 pk = w.retention_cap_submit.max,
             )),
-            "API: VB/IB retention cap hit before a rename alloc (drain=cheap, submit=GPU wait)",
+            "API: VB/IB retention cap hit before an alloc or a create (drain=cheap, submit=GPU wait)",
         );
         let (avg_fmt, peak_fmt) = format_kb_pair(vbib_ret_kb, vbib_ret_peak_kb);
         self.res_row(

@@ -285,8 +285,9 @@ path](#which-target-reads-which-path) says when it runs without `WINE_SDK`.
 `MTLD3D_NATIVE_D3D=1` sets the `cfg(native_d3d)` that selects the unix side's
 native host; a non-Windows `d3d9` without it fails to build. `d3d9` is built
 as a static library and linked by the Makefile with `NATIVE_D3D_EXPORTS` as
-its only exports: `Direct3DCreate9`, `Direct3DCreate9Ex`, `Direct3DCreate8`
-and `mtld3d_set_lock_memory_source`, plus the MacBeth host's C hooks
+its only exports: `Direct3DCreate9`, `Direct3DCreate9Ex`, `Direct3DCreate8`,
+`mtld3d_set_lock_memory_source` and `mtld3d_set_max_fps`, plus the MacBeth
+host's C hooks
 (`mtld3d_set_present_hook`, `mtld3d_set_scene_hook`, the capture and temporal
 setters and the camera provider) and the getters a hook reads its frame
 through ([`NATIVE.md`](../NATIVE.md)). The build fails, naming the symbol,

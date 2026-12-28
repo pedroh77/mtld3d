@@ -45,7 +45,7 @@ const PS_WHITE: [u32; 5] = [
     0x0000_FFFF,
 ];
 
-const POSITION_DECL: [D3DVERTEXELEMENT9; 2] = [
+pub const POSITION_DECL: [D3DVERTEXELEMENT9; 2] = [
     D3DVERTEXELEMENT9 {
         stream: 0,
         offset: 0,
@@ -261,6 +261,115 @@ fn child_resources_balance_device_refcount() {
         drop(q);
         assert_eq!(h.device_refcount(), base, "query release balances");
     }
+}
+
+/// Check that binding `object`, just created, adds nothing to the device's count.
+///
+/// `base` is the count without the object. Its device reference goes with
+/// the application's own, though the device still binds it.
+fn check_binding_holds_no_device<T>(
+    h: &Harness,
+    base: u32,
+    label: &str,
+    object: T,
+    bind: impl FnOnce(&T) -> i32,
+) {
+    assert_eq!(h.device_refcount(), base + 1, "{label}: created");
+    assert_eq!(bind(&object), D3D_OK, "{label}: bind");
+    assert_eq!(h.device_refcount(), base + 1, "{label}: bound");
+    drop(object);
+    assert_eq!(h.device_refcount(), base, "{label}: released while bound");
+}
+
+/// The device's count covers the objects the application holds, never the ones it only binds.
+///
+/// An application that releases its device until the count is zero, or that
+/// compares the count with what it holds, depends on it: a binding counted
+/// as well would have it release references that belong to its objects.
+#[test]
+fn a_bound_object_holds_the_device_only_while_the_application_holds_it() {
+    let h = Harness::new();
+    let base = h.device_refcount();
+    for pool in [D3DPOOL_DEFAULT, D3DPOOL_MANAGED] {
+        let label = |kind: &str| format!("{kind}, pool {pool}");
+        check_binding_holds_no_device(
+            &h,
+            base,
+            &label("vertex buffer"),
+            h.create_vertex_buffer(64, 0, D3DFVF_XYZ, pool),
+            |buffer| h.set_stream_source(0, buffer, 0, 12),
+        );
+        check_binding_holds_no_device(
+            &h,
+            base,
+            &label("index buffer"),
+            h.create_index_buffer(64, 0, D3DFMT_INDEX16, pool),
+            |buffer| h.set_indices(buffer),
+        );
+        check_binding_holds_no_device(
+            &h,
+            base,
+            &label("texture"),
+            h.create_texture(4, 4, 1, 0, D3DFMT_A8R8G8B8, pool),
+            |texture| h.set_texture(0, texture),
+        );
+        check_binding_holds_no_device(
+            &h,
+            base,
+            &label("cube texture"),
+            h.create_cube_texture_owned(4, 1, 0, D3DFMT_A8R8G8B8, pool),
+            |texture| h.set_cube_texture(1, texture),
+        );
+        check_binding_holds_no_device(
+            &h,
+            base,
+            &label("volume texture"),
+            h.try_create_volume_texture([4, 4, 2], 1, 0, D3DFMT_A8R8G8B8, pool)
+                .1
+                .expect("CreateVolumeTexture"),
+            |texture| h.set_volume_texture(2, texture),
+        );
+    }
+    check_binding_holds_no_device(
+        &h,
+        base,
+        "vertex shader",
+        h.create_vertex_shader(&VS_PASSTHROUGH),
+        |shader| h.set_vertex_shader(shader),
+    );
+    check_binding_holds_no_device(
+        &h,
+        base,
+        "pixel shader",
+        h.create_pixel_shader(&PS_WHITE),
+        |shader| h.set_pixel_shader(shader),
+    );
+    check_binding_holds_no_device(
+        &h,
+        base,
+        "vertex declaration",
+        h.create_vertex_declaration(&POSITION_DECL),
+        |declaration| h.set_vertex_declaration(declaration),
+    );
+    check_binding_holds_no_device(
+        &h,
+        base,
+        "render target",
+        h.create_render_target(64, 64, D3DFMT_A8R8G8B8),
+        |surface| h.set_render_target(0, surface),
+    );
+    check_binding_holds_no_device(
+        &h,
+        base,
+        "depth-stencil surface",
+        h.create_depth_stencil_surface(64, 64, D3DFMT_D24S8),
+        |surface| h.set_depth_stencil_surface(surface),
+    );
+    assert_eq!(h.set_fvf(D3DFVF_XYZ), D3D_OK, "SetFVF");
+    assert_eq!(h.device_refcount(), base, "the declaration of an FVF");
+    assert_eq!(h.begin_state_block(), D3D_OK, "BeginStateBlock");
+    assert_eq!(h.device_refcount(), base, "an open recording");
+    assert_eq!(h.release_device(), base - 1, "the device's own release");
 }
 
 /// A `D3DSBT_ALL` state block captures the bound state.
@@ -588,11 +697,8 @@ fn surface_get_container_queries_the_actual_container() {
 
 /// `GetDevice` names the device that created the resource, in every pool.
 ///
-/// MANAGED is covered because a managed resource deliberately does not pin its
-/// device: it still came from one, and reporting otherwise would be a wrong
-/// answer rather than a missing feature. The returned reference is the
-/// caller's, so it is released here and the count is checked back to its
-/// pre-call value.
+/// The returned reference is the caller's, so it is released here and the
+/// count is checked back to its pre-call value.
 #[test]
 fn resource_get_device_returns_the_creating_device() {
     let h = Harness::new();
@@ -613,9 +719,6 @@ fn resource_get_device_returns_the_creating_device() {
         );
     };
 
-    // MANAGED and SCRATCH are the pools that deliberately do not pin the
-    // device. A resource in one still came from a device, and answering
-    // otherwise would be a wrong answer rather than a missing feature.
     for (pool, label) in [
         (D3DPOOL_DEFAULT, "texture (DEFAULT)"),
         (D3DPOOL_MANAGED, "texture (MANAGED)"),
@@ -654,8 +757,7 @@ fn resource_get_device_returns_the_creating_device() {
 
     // A surface belonging to a texture holds no device of its own: it answers
     // through the texture, which is the object the device detaches at
-    // teardown. MANAGED is the case that matters, since its texture is not
-    // pinned by the surfaces handed out of it.
+    // teardown.
     for (pool, label) in [
         (D3DPOOL_DEFAULT, "texture surface (DEFAULT)"),
         (D3DPOOL_MANAGED, "texture surface (MANAGED)"),
@@ -717,18 +819,18 @@ fn check_holds_device_past_app_reference(
     );
 }
 
-/// A system-memory resource holds its device past the application's last reference.
+/// A resource with a system-memory copy holds its device past the app's last reference.
 ///
 /// Every D3D9 resource holds one reference on the device that created it, so
 /// the device is destroyed by the last of them to go and not by the
-/// application's own `Release`. The two system-memory pools change where the
-/// pixels live, not who owns whom: a `D3DPOOL_SCRATCH` cube, which keeps no
-/// Metal texture at all, answers `GetDevice` with a live device after the
-/// application has dropped its reference, exactly as the `D3DPOOL_SYSTEMMEM`
-/// 2D texture beside it does. Each case releases the device it was created
-/// from, so each gets its own harness, and each drops its resource last: a run
-/// that reaches the end tore device and resource down in that order without
-/// faulting.
+/// application's own `Release`. The pool changes where the pixels live, not
+/// who owns whom: a `D3DPOOL_SCRATCH` cube, which keeps no Metal texture at
+/// all, answers `GetDevice` with a live device after the application has
+/// dropped its reference, exactly as the `D3DPOOL_SYSTEMMEM` and
+/// `D3DPOOL_MANAGED` 2D textures beside it do. Each case releases the device
+/// it was created from, so each gets its own harness, and each drops its
+/// resource last: a run that reaches the end tore device and resource down in
+/// that order without faulting.
 #[test]
 fn a_system_memory_resource_holds_the_device_past_the_app_reference() {
     {
@@ -742,6 +844,12 @@ fn a_system_memory_resource_holds_the_device_past_the_app_reference() {
         let base = h.device_refcount();
         let tex = h.create_texture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM);
         check_holds_device_past_app_reference(&h, base, "SYSTEMMEM texture", &|| tex.get_device());
+    }
+    {
+        let h = Harness::new();
+        let base = h.device_refcount();
+        let tex = h.create_texture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED);
+        check_holds_device_past_app_reference(&h, base, "MANAGED texture", &|| tex.get_device());
     }
 }
 

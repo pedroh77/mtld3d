@@ -153,9 +153,11 @@ pub struct Mtld3dConfig {
     ///
     /// Default: `true`. File key: `shaderCache.enable`.
     pub shader_cache_enable: bool,
-    /// Directory the process's disk shader cache file (`mtld3d_shaders.bin`) goes into.
+    /// Directory the shader cache file goes into, with its lock and temporary files.
     ///
-    /// Empty string = beside the executable. Default: `""`. File key: `shaderCache.dir`.
+    /// Resolved against the executable's directory; an absolute path stands
+    /// as is. Empty string = the executable's directory. Default: `""`. File
+    /// key: `shaderCache.dir`.
     pub shader_cache_dir: String,
     /// Build first-seen shader libraries and render pipelines on worker threads.
     ///
@@ -272,10 +274,11 @@ pub struct Mtld3dConfig {
     /// Proactive cap on live VB/IB retained-`PageBox` bytes.
     ///
     /// When live retention reaches this, the capped alloc path (a Lock
-    /// rename, or a `Staged` buffer's `Unlock` snapshot) drains retired
-    /// backings and, if still over, forces a mid-frame GPU-sync before
-    /// allocating, bounding peak PE-heap retention so a camera-turn
-    /// rename burst can't thrash the 32-bit game process.
+    /// rename, or a `Staged` buffer's `Unlock` snapshot) and the create of a
+    /// vertex or index buffer drain retired backings and, if still over,
+    /// force a mid-frame GPU-sync before allocating, bounding peak PE-heap
+    /// retention so a camera-turn rename burst can't thrash the 32-bit game
+    /// process.
     /// This is the only bound: allocation itself is infallible, so `0`
     /// means unbounded retention and an abort if the address space does
     /// run out (the A/B baseline arm). Default: 512 MiB. File key:
@@ -624,11 +627,11 @@ pub fn log_options(cfg: &Mtld3dConfig) {
     );
     info!(
         target: crate::LOG_TARGET,
-        "config: shader.asyncCompile = {}", cfg.shader_async_compile
+        "config: shaderCache.dir = {:?}", cfg.shader_cache_dir
     );
     info!(
         target: crate::LOG_TARGET,
-        "config: shaderCache.dir = {:?}", cfg.shader_cache_dir
+        "config: shader.asyncCompile = {}", cfg.shader_async_compile
     );
     info!(target: crate::LOG_TARGET, "config: log.dir = {:?}", cfg.log_dir);
     info!(

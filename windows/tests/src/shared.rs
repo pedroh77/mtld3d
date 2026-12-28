@@ -97,6 +97,15 @@ impl SharedDevice<'_> {
         }
     }
 
+    /// `SetTexture` at `stage`, of a texture any device may have created; `None` unbinds.
+    #[must_use]
+    pub fn set_texture(&self, stage: u32, texture: Option<&SharedTexture<'_>>) -> i32 {
+        let texture = texture.map_or(core::ptr::null_mut(), SharedTexture::texture);
+        // SAFETY: vtable thunk; the device and the texture are live and
+        // callable from any thread, and a null texture unbinds the stage.
+        unsafe { (self.vtbl().set_texture)(self.device(), stage, texture) }
+    }
+
     /// `BeginScene`.
     #[must_use]
     pub fn begin_scene(&self) -> i32 {
@@ -234,6 +243,17 @@ impl SharedDevice<'_> {
         }
     }
 
+    /// Hand `vb` over, for whichever thread drops the result to release it.
+    #[must_use]
+    pub fn hand_over_vertex_buffer<'a>(&self, vb: VertexBuffer<'a>) -> HandedVertexBuffer<'a> {
+        let handed = HandedVertexBuffer {
+            vb: vb.as_ptr() as usize,
+            _marker: PhantomData,
+        };
+        core::mem::forget(vb);
+        handed
+    }
+
     /// A handle to `query` for another thread; the query outlives the handle.
     #[must_use]
     pub fn share_query<'a>(&self, query: &'a Query<'_>) -> SharedQuery<'a> {
@@ -245,8 +265,9 @@ impl SharedDevice<'_> {
 
     /// A handle to `texture` for another thread; the texture outlives the handle.
     ///
-    /// The handle stays usable after the device is released when the texture
-    /// does not pin it (`D3DPOOL_MANAGED`), as D3D9 allows.
+    /// The handle stays usable after the device is torn down, as D3D9
+    /// allows. The texture holds the device until then, so that takes a
+    /// device released until its count is zero.
     #[must_use]
     pub fn share_texture<'a>(&self, texture: &'a Texture<'_>) -> SharedTexture<'a> {
         SharedTexture {
@@ -327,6 +348,18 @@ impl SharedVertexBuffer<'_> {
         unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), bits.cast::<u32>(), words.len()) };
         // SAFETY: vtable thunk; balances the lock above.
         unsafe { (self.vtbl().unlock)(self.vb()) }
+    }
+}
+
+/// The reference of a vertex buffer, released on the thread that drops this.
+pub struct HandedVertexBuffer<'a> {
+    vb: usize,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl Drop for HandedVertexBuffer<'_> {
+    fn drop(&mut self) {
+        drop(VertexBuffer::from_raw(self.vb as *mut c_void));
     }
 }
 

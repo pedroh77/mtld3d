@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.20.0-p1'
+        default: 'mtld3d-v0.21.0-p1'
       release_title:
         description: 'Optional GitHub Release title'
         required: false
@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  DEFAULT_RELEASE_TAG: mtld3d-v0.20.0-p1
+  DEFAULT_RELEASE_TAG: mtld3d-v0.21.0-p1
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and MacBeth supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -60,6 +60,7 @@ jobs:
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_hook$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_wait_hook$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_max_fps$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_capture_enabled$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_requirements$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_scene_color$"
@@ -86,7 +87,7 @@ jobs:
           TITLE: ${{ inputs.release_title }}
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          NOTES="Built from pedroh77/mtld3d@${SHORT_SHA} (${GITHUB_REF_NAME}): the MacBeth patch series (present/scene hooks, depth + scene-colour capture, MetalFX Temporal, scene-only CAS, VSync pacing margin) merged with upstream athei/mtld3d v0.20.0.
+          NOTES="Built from pedroh77/mtld3d@${SHORT_SHA} (${GITHUB_REF_NAME}): the MacBeth patch series (present/scene hooks, depth + scene-colour capture, MetalFX Temporal, scene-only CAS, VSync pacing margin) with a selective native port from athei/mtld3d v0.21.0 (runtime FPS API and native build/export updates).
 
           SHA-256:
           \`\`\`

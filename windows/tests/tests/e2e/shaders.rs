@@ -7,7 +7,7 @@ use core::ffi::c_void;
 
 use mtld3d_tests::{
     Harness, HarnessConfig, PosColorVertex, PosVertex, VolumeVertex, assert_child_passed_one_test,
-    assert_pixel_approx, copy_test_executable, current_test_path,
+    assert_pixel_approx, copy_test_executable, current_test_path, deref_vtbl,
 };
 use mtld3d_types::{
     D3DCLEAR_STENCIL, D3DCLEAR_ZBUFFER, D3DDECL_END_STREAM, D3DDECLTYPE_D3DCOLOR,
@@ -17,12 +17,12 @@ use mtld3d_types::{
     D3DERR_INVALIDCALL, D3DFMT_D24S8, D3DFVF_DIFFUSE, D3DFVF_TEX1, D3DFVF_TEXTUREFORMAT3,
     D3DFVF_XYZ, D3DPOOL_MANAGED, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP, D3DRS_ALPHABLENDENABLE,
     D3DRS_COLORWRITEENABLE, D3DRS_LIGHTING, D3DRS_SRGBWRITEENABLE, D3DRS_ZENABLE, D3DTA_DIFFUSE,
-    D3DTOP_SELECTARG1, D3DTSS_COLORARG1, D3DTSS_COLOROP, D3DVERTEXELEMENT9,
+    D3DTOP_SELECTARG1, D3DTSS_COLORARG1, D3DTSS_COLOROP, D3DVERTEXELEMENT9, IDirect3DDevice9Vtbl,
 };
 
 use super::device::{
-    PRIVATE_LOG_FILTER, await_logged_lines, run_child_keeping_logs, run_in_private_log_child,
-    running_as,
+    PRIVATE_LOG_FILTER, await_logged_lines, logged_lines, run_child_keeping_logs,
+    run_in_private_log_child, running_as,
 };
 
 /// `vs_2_0`: `dcl_position v0; mov oPos, v0;`
@@ -182,6 +182,86 @@ const VS1_RCP_UNSWIZZLED: [u32; 14] = [
     0x0000_FFFF,
 ];
 
+/// A `ps_3_0` program: `def c1, 200, 0, 0, 0`, then `body`.
+fn ps_with_200(body: &[u32]) -> Vec<u32> {
+    let mut code = vec![
+        0xFFFF_0300,
+        0x0500_0051,
+        0xA00F_0001,
+        200.0_f32.to_bits(),
+        0,
+        0,
+        0,
+    ];
+    code.extend_from_slice(body);
+    code.push(0x0000_FFFF);
+    code
+}
+
+/// A `vs_2_0` program that normalizes `c0` by hand and adds `c1`, as the colour.
+const VS_NORMALIZE_C0: [u32; 23] = [
+    0xFFFE_0200,
+    // dcl_position v0
+    0x0200_001F,
+    0x8000_0000,
+    0x900F_0000,
+    // mov oPos, v0
+    0x0200_0001,
+    0xC00F_0000,
+    0x90E4_0000,
+    // dp3 r0, c0, c0
+    0x0300_0008,
+    0x800F_0000,
+    0xA0E4_0000,
+    0xA0E4_0000,
+    // rsq r0, r0.x
+    0x0200_0007,
+    0x800F_0000,
+    0x8000_0000,
+    // mul r0, r0, c0
+    0x0300_0005,
+    0x800F_0000,
+    0x80E4_0000,
+    0xA0E4_0000,
+    // add oD0, r0, c1
+    0x0300_0002,
+    0xD00F_0000,
+    0x80E4_0000,
+    0xA0E4_0001,
+    0x0000_FFFF,
+];
+
+/// Draw one frame per row of (`ps_3_0` program, `c0.xyz`, expected pixel, label).
+///
+/// Every row runs before the assertion, which names all the wrong ones.
+fn assert_pixels(rows: &[(&[u32], [f32; 3], u32, &str)]) {
+    let h = Harness::new();
+    let vs = h.create_vertex_shader(&VS_BC);
+    assert_eq!(h.set_vertex_shader(&vs), 0, "SetVertexShader");
+    assert_eq!(h.set_fvf(D3DFVF_XYZ), 0, "SetFVF");
+    let tri = centered_triangle();
+    let mut wrong = Vec::new();
+    for &(code, [x, y, z], expected, what) in rows {
+        let ps = h.create_pixel_shader(code);
+        assert_eq!(h.set_pixel_shader(&ps), 0, "SetPixelShader");
+        assert_eq!(
+            h.set_pixel_shader_constant_f(0, &[x, y, z, 0.0]),
+            0,
+            "{what}"
+        );
+        h.render_once(0xFF00_00FF, |d| {
+            assert_eq!(d.draw_primitive_up(D3DPT_TRIANGLELIST, 1, &tri), 0, "draw");
+        });
+        let pixel = h.read_pixel(320, 280);
+        if pixel != expected {
+            wrong.push(format!("{what}: {pixel:#010x}, not {expected:#010x}"));
+        }
+        assert_eq!(h.clear_pixel_shader(), 0, "unbind PS");
+    }
+    assert_eq!(h.clear_vertex_shader(), 0, "unbind VS");
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}
+
 pub const fn centered_triangle() -> [PosVertex; 3] {
     [
         PosVertex {
@@ -241,6 +321,72 @@ fn user_shader_constant_drives_color() {
         h.read_pixel(320, 280),
         0xFF00_FF00,
         "constant green via user shader"
+    );
+
+    assert_eq!(h.clear_vertex_shader(), 0, "unbind VS");
+    assert_eq!(h.clear_pixel_shader(), 0, "unbind PS");
+}
+
+/// A pixel shader's slot survives a `CreateVertexShader` that refuses its bytecode.
+///
+/// An app may pass one slot to both calls and bind whatever it holds
+/// afterwards. A cleared slot binds no pixel shader, which draws through the
+/// fixed-function stage and returns `D3D_OK` all the way. `CreatePixelShader`
+/// clears the slot when it fails.
+#[test]
+fn refused_vertex_shader_leaves_the_callers_slot() {
+    let h = Harness::new();
+    let vs = h.create_vertex_shader(&VS_BC);
+    let ps = h.create_pixel_shader(&PS_BC);
+    // SAFETY: the harness device is live for the harness lifetime.
+    let vt = unsafe { deref_vtbl::<IDirect3DDevice9Vtbl>(h.device()) };
+
+    let mut slot = ps.as_ptr();
+    // SAFETY: vtable thunk; the tokens are read-only, `slot` is writable.
+    let hr = unsafe { (vt.create_vertex_shader)(h.device(), PS_BC.as_ptr(), &raw mut slot) };
+    assert_eq!(
+        hr, D3DERR_INVALIDCALL,
+        "CreateVertexShader from pixel shader bytecode"
+    );
+
+    assert_eq!(h.set_vertex_shader(&vs), 0, "SetVertexShader");
+    // SAFETY: vtable thunk; `slot` holds null or the pixel shader `ps` keeps alive.
+    let hr = unsafe { (vt.set_pixel_shader)(h.device(), slot) };
+    assert_eq!(hr, 0, "SetPixelShader from the slot");
+    assert_eq!(h.set_fvf(D3DFVF_XYZ), 0, "SetFVF");
+    assert_eq!(
+        h.set_pixel_shader_constant_f(0, &[1.0, 0.0, 0.0, 1.0]),
+        0,
+        "SetPSConstF(red)"
+    );
+    h.render_once(0xFF00_00FF, |d| {
+        assert_eq!(
+            d.draw_primitive_up(D3DPT_TRIANGLELIST, 1, &centered_triangle()),
+            0,
+            "draw"
+        );
+    });
+    assert_eq!(
+        h.read_pixel(320, 280),
+        0xFFFF_0000,
+        "the slot's pixel shader draws its constant"
+    );
+    assert_eq!(slot, ps.as_ptr(), "the slot after the refused call");
+
+    // SAFETY: as above, without a program.
+    let hr = unsafe { (vt.create_vertex_shader)(h.device(), core::ptr::null(), &raw mut slot) };
+    assert_eq!(hr, D3DERR_INVALIDCALL, "CreateVertexShader(NULL)");
+    assert_eq!(slot, ps.as_ptr(), "the slot after the call without tokens");
+
+    // SAFETY: vtable thunk; the tokens are read-only, `slot` is writable.
+    let hr = unsafe { (vt.create_pixel_shader)(h.device(), VS_BC.as_ptr(), &raw mut slot) };
+    assert_eq!(
+        hr, D3DERR_INVALIDCALL,
+        "CreatePixelShader from vertex shader bytecode"
+    );
+    assert!(
+        slot.is_null(),
+        "a refused CreatePixelShader clears the slot"
     );
 
     assert_eq!(h.clear_vertex_shader(), 0, "unbind VS");
@@ -522,6 +668,149 @@ fn body_share_workload() {
         before_draw,
         "pre-warmed shaders append no record"
     );
+}
+
+#[test]
+fn shader_cache_dir_holds_the_cache() {
+    /// The copy of the test executable that names a shader cache directory.
+    const CHILD_NAME: &str = "shader-cache-dir.exe";
+
+    if running_as(CHILD_NAME) {
+        shader_cache_dir_workload();
+        return;
+    }
+    // A copy alone in a directory of its own, so whatever lands beside the
+    // executable is this workload's.
+    run_in_private_log_child(CHILD_NAME, PRIVATE_LOG_FILTER);
+}
+
+/// Record a cache in a directory that does not exist yet, and none beside the executable.
+///
+/// Two later devices, alive at once and naming that directory by its
+/// relative path and by its absolute one with a trailing slash, pre-warm
+/// from it and append nothing. A device whose directory cannot be created,
+/// since a file has its name, or whose directory refuses the lock file, draws
+/// without a cache, says so in one line and leaves none beside the executable
+/// either. One with the cache off does not create the directory it names.
+fn shader_cache_dir_workload() {
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    let exe = std::env::current_exe().expect("resolve test executable");
+    let exe_dir = exe.parent().expect("test executable has a parent");
+    let beside = [
+        exe_dir.join("mtld3d_shaders.bin"),
+        exe_dir.join("mtld3d_shaders.bin.lock"),
+    ];
+
+    let named = Harness::with_config("shaderCache.enable=true;shaderCache.dir=cache/gemälde");
+    assert_eq!(
+        draw_with_pixel_shader(&named, &PS_BC, RED),
+        0xFFFF_0000,
+        "draw with a named cache directory"
+    );
+    assert_eq!(named.release_device(), 0, "release first device");
+    let cache = exe_dir.join("cache/gemälde/mtld3d_shaders.bin");
+    // Before `load` below, which would create the lock itself.
+    assert!(
+        exe_dir
+            .join("cache/gemälde/mtld3d_shaders.bin.lock")
+            .exists(),
+        "the lock is beside the cache it guards"
+    );
+    let load = || {
+        let mtld3d_core::shader_cache::CacheLoad::Current(records) =
+            mtld3d_core::shader_cache::load(&cache).expect("load the cache from its directory")
+        else {
+            panic!("the device left no current cache in the directory it was given");
+        };
+        records
+    };
+    let records = load();
+    assert_eq!(records.shaders.len(), 2, "one VS and one PS recorded");
+    assert_eq!(records.pipelines.len(), 1, "one pipeline recorded");
+
+    let plain = Harness::with_config("shaderCache.enable=true;shaderCache.dir=cache/gemälde");
+    let absolute = Harness::with_config(
+        format!(
+            "shaderCache.enable=true;shaderCache.dir={}/",
+            exe_dir.join("cache/gemälde").display()
+        )
+        .leak(),
+    );
+    for h in [&plain, &absolute] {
+        assert_eq!(
+            draw_with_pixel_shader(h, &PS_BC, RED),
+            0xFFFF_0000,
+            "draw with a cache two devices share"
+        );
+    }
+    let summaries = await_logged_lines(" pre-warmed in ", 2);
+    assert!(
+        summaries
+            .iter()
+            .all(|line| line.contains("shaders:    2 pre-warmed in ")),
+        "both devices pre-warm from the named directory: {summaries:?}"
+    );
+    assert_eq!(plain.release_device(), 0, "release second device");
+    assert_eq!(absolute.release_device(), 0, "release third device");
+    let records = load();
+    assert_eq!(records.shaders.len(), 2, "no shader recorded again");
+    assert_eq!(records.pipelines.len(), 1, "no pipeline recorded again");
+    assert!(
+        !records.needs_compaction,
+        "pre-warmed draws append no record"
+    );
+
+    std::fs::write(exe_dir.join("taken"), b"").expect("create the file in the way");
+    let blocked = Harness::with_config("shaderCache.enable=true;shaderCache.dir=taken");
+    assert_eq!(
+        draw_with_pixel_shader(&blocked, &PS_BC, RED),
+        0xFFFF_0000,
+        "draw without a usable cache directory"
+    );
+    assert_eq!(blocked.release_device(), 0, "release fourth device");
+    let _ = await_logged_lines("encoder: shader cache: cannot create", 1);
+    let cache_warnings = || -> Vec<_> {
+        logged_lines(" WARN ")
+            .into_iter()
+            .filter(|line| line.contains("shader cache") || line.contains("shader_cache"))
+            .collect()
+    };
+    let warnings = cache_warnings();
+    assert_eq!(warnings.len(), 1, "one line says so: {warnings:?}");
+
+    // A directory where the lock file belongs refuses the open on every
+    // platform, as a directory without write permission does.
+    std::fs::create_dir_all(exe_dir.join("refused/mtld3d_shaders.bin.lock"))
+        .expect("create the directory in the way");
+    let refused = Harness::with_config("shaderCache.enable=true;shaderCache.dir=refused");
+    assert_eq!(
+        draw_with_pixel_shader(&refused, &PS_BC, RED),
+        0xFFFF_0000,
+        "draw with a cache directory that takes no file"
+    );
+    assert_eq!(refused.release_device(), 0, "release fifth device");
+    let _ = await_logged_lines("failed, cache disabled: ", 1);
+    let warnings = cache_warnings();
+    assert_eq!(warnings.len(), 2, "one more line says so: {warnings:?}");
+    assert!(
+        !exe_dir.join("refused/mtld3d_shaders.bin").exists(),
+        "a cache that cannot be locked is not written"
+    );
+
+    let off = Harness::with_config("shaderCache.enable=false;shaderCache.dir=unused");
+    assert_eq!(
+        draw_with_pixel_shader(&off, &PS_BC, RED),
+        0xFFFF_0000,
+        "draw with the cache off"
+    );
+    assert_eq!(off.release_device(), 0, "release sixth device");
+    assert!(
+        !exe_dir.join("unused").exists(),
+        "a cache that is off creates no directory"
+    );
+    for path in &beside {
+        assert!(!path.exists(), "{} was written", path.display());
+    }
 }
 
 #[test]
@@ -843,6 +1132,193 @@ fn vs_1_1_rcp_without_a_replicate_swizzle_reads_w() {
         0x8080_8080,
         "rcp of an unswizzled c0 broadcasts 1 / c0.w"
     );
+
+    assert_eq!(h.clear_vertex_shader(), 0, "unbind VS");
+    assert_eq!(h.clear_pixel_shader(), 0, "unbind PS");
+}
+
+/// The `log`, `rcp` or `rsq` of zero drops out of a product with a zero factor.
+///
+/// D3D9 multiplies by the rule that 0 times anything is 0.
+#[test]
+fn zero_times_rcp_rsq_or_log_of_zero_is_zero() {
+    // mov_sat r0, c0.x; log r0, r0.x; mul r1, c0.y, c1.x; mul r0, r1, r0; exp oC0, r0.x
+    let scaled_exponent = ps_with_200(&[
+        0x0200_0001,
+        0x801F_0000,
+        0xA000_0000,
+        0x0200_000F,
+        0x800F_0000,
+        0x8000_0000,
+        0x0300_0005,
+        0x800F_0001,
+        0xA055_0000,
+        0xA000_0001,
+        0x0300_0005,
+        0x800F_0000,
+        0x80E4_0001,
+        0x80E4_0000,
+        0x0200_000E,
+        0x800F_0800,
+        0x8000_0000,
+    ]);
+    // mov_sat r0, c0.x; log r0, r0.x; mul r0, r0, c1.x; mul r0, c0.y, r0; exp oC0, r0.x
+    let scaled_log = ps_with_200(&[
+        0x0200_0001,
+        0x801F_0000,
+        0xA000_0000,
+        0x0200_000F,
+        0x800F_0000,
+        0x8000_0000,
+        0x0300_0005,
+        0x800F_0000,
+        0x80E4_0000,
+        0xA000_0001,
+        0x0300_0005,
+        0x800F_0000,
+        0xA055_0000,
+        0x80E4_0000,
+        0x0200_000E,
+        0x800F_0800,
+        0x8000_0000,
+    ]);
+    // rcp r0, c0.x; mad oC0, r0, c0.y, c0.z
+    let rcp = ps_with_200(&[
+        0x0200_0006,
+        0x800F_0000,
+        0xA000_0000,
+        0x0400_0004,
+        0x800F_0800,
+        0x80E4_0000,
+        0xA055_0000,
+        0xA0AA_0000,
+    ]);
+    // rsq r0, c0.x; mad oC0, r0, c0.y, c0.z
+    let rsq = ps_with_200(&[
+        0x0200_0007,
+        0x800F_0000,
+        0xA000_0000,
+        0x0400_0004,
+        0x800F_0800,
+        0x80E4_0000,
+        0xA055_0000,
+        0xA0AA_0000,
+    ]);
+    // rcp r0, c0.x; mul r0, r0, r0; mad oC0, r0, c0.y, c0.z
+    let rcp_squared = ps_with_200(&[
+        0x0200_0006,
+        0x800F_0000,
+        0xA000_0000,
+        0x0300_0005,
+        0x800F_0000,
+        0x80E4_0000,
+        0x80E4_0000,
+        0x0400_0004,
+        0x800F_0800,
+        0x80E4_0000,
+        0xA055_0000,
+        0xA0AA_0000,
+    ]);
+
+    // A NaN reads black. The rows with no zero factor pin that a large result
+    // still saturates and that an ordinary one is exact. Those give 0.4, code
+    // 102 with no remainder, so no GPU's rounding decides the byte.
+    let white = 0xFFFF_FFFF;
+    let two_fifths = 0x6666_6666;
+    assert_pixels(&[
+        (
+            &scaled_exponent,
+            [-1.0, 0.0, 0.0],
+            white,
+            "exp((0 * 200) * log(0))",
+        ),
+        (
+            &scaled_exponent,
+            [-1.0, 0.25, 0.0],
+            0,
+            "exp((0.25 * 200) * log(0))",
+        ),
+        (
+            &scaled_exponent,
+            [0.16, 0.0025, 0.0],
+            two_fifths,
+            "exp((0.0025 * 200) * log(0.16))",
+        ),
+        (
+            &scaled_log,
+            [-1.0, 0.0, 0.0],
+            white,
+            "exp(0 * (log(0) * 200))",
+        ),
+        (
+            &scaled_log,
+            [-1.0, 0.25, 0.0],
+            0,
+            "exp(0.25 * (log(0) * 200))",
+        ),
+        (&rcp, [0.0, 0.0, 1.0], white, "rcp(0) * 0 + 1"),
+        (&rcp, [-0.0, 0.0, 1.0], white, "rcp(-0) * 0 + 1"),
+        (&rcp, [1e-39, 0.0, 1.0], white, "rcp(1e-39) * 0 + 1"),
+        (&rcp, [0.0, 0.5, 0.0], white, "rcp(0) * 0.5"),
+        (&rcp, [2.5, 1.0, 0.0], two_fifths, "rcp(2.5)"),
+        (&rcp_squared, [0.0, 0.0, 1.0], white, "rcp(0)^2 * 0 + 1"),
+        (&rsq, [0.0, 0.0, 1.0], white, "rsq(0) * 0 + 1"),
+        (&rsq, [0.0, 0.5, 0.0], white, "rsq(0) * 0.5"),
+        (&rsq, [6.25, 1.0, 0.0], two_fifths, "rsq(6.25)"),
+    ]);
+}
+
+/// 0 to the power of 0 is 1, and `pow` takes the absolute value of its base.
+#[test]
+fn pow_of_zero_with_a_zero_exponent_is_one() {
+    // mov r1, c0.y; pow oC0, c0.x, r1.x
+    let pow = ps_with_200(&[
+        0x0200_0001,
+        0x800F_0001,
+        0xA055_0000,
+        0x0300_0020,
+        0x800F_0800,
+        0xA000_0000,
+        0x8000_0001,
+    ]);
+    let white = 0xFFFF_FFFF;
+    // 0.4 is code 102 with no remainder, so no GPU's rounding decides the byte.
+    let two_fifths = 0x6666_6666;
+    assert_pixels(&[
+        (&pow, [0.0, 0.0, 0.0], white, "pow(0, 0)"),
+        (&pow, [0.0, 0.5, 0.0], 0, "pow(0, 0.5)"),
+        (&pow, [0.0, -1.0, 0.0], white, "pow(0, -1)"),
+        (&pow, [0.25, 0.0, 0.0], white, "pow(0.25, 0)"),
+        (&pow, [0.16, 0.5, 0.0], two_fifths, "pow(0.16, 0.5)"),
+        (&pow, [-0.16, 0.5, 0.0], two_fifths, "pow(-0.16, 0.5)"),
+    ]);
+}
+
+/// Normalizing a zero vector with `dp3`, `rsq` and `mul` in a vertex shader gives zero.
+#[test]
+fn vs_rsq_of_zero_normalizes_a_zero_vector_to_zero() {
+    let h = Harness::new();
+    let vs = h.create_vertex_shader(&VS_NORMALIZE_C0);
+    let ps = h.create_pixel_shader(&PS_COLOR_PASSTHROUGH);
+    assert_eq!(h.set_vertex_shader(&vs), 0, "SetVertexShader");
+    assert_eq!(h.set_pixel_shader(&ps), 0, "SetPixelShader");
+    assert_eq!(h.set_fvf(D3DFVF_XYZ), 0, "SetFVF");
+    assert_eq!(
+        h.set_vertex_shader_constant_f(1, &[0.0, 0.0, 1.0, 1.0]),
+        0,
+        "SetVSConstF"
+    );
+    let tri = centered_triangle();
+    for (vector, expected, what) in [
+        ([0.0, 0.0, 0.0, 0.0], 0xFF00_00FF, "zero vector"),
+        ([4.0, 0.0, 0.0, 0.0], 0xFFFF_00FF, "vector along x"),
+    ] {
+        assert_eq!(h.set_vertex_shader_constant_f(0, &vector), 0, "SetVSConstF");
+        h.render_once(0xFF00_FF00, |d| {
+            assert_eq!(d.draw_primitive_up(D3DPT_TRIANGLELIST, 1, &tri), 0, "draw");
+        });
+        assert_eq!(h.read_pixel(320, 280), expected, "{what}");
+    }
 
     assert_eq!(h.clear_vertex_shader(), 0, "unbind VS");
     assert_eq!(h.clear_pixel_shader(), 0, "unbind PS");

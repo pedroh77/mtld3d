@@ -4,6 +4,8 @@ unix/conformance/src/model.rs Leg Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,H
 unix/conformance/src/model.rs Site Clone,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/conformance/src/model.rs Subtest Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/conformance/src/model.rs Variant Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
+unix/e2e/src/main.rs CutShort Debug,Clone,Copy,PartialEq,Eq
+unix/e2e/src/run.rs Cause Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs ExitKind Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs Loader Debug,Clone,PartialEq,Eq
 unix/shared/src/commands.rs BlitCommand Clone,Copy
@@ -113,6 +115,8 @@ windows/core/src/depth_stencil_state.rs DepthStencilKey Clone,Copy,PartialEq,Eq,
 windows/core/src/depth_stencil_state.rs DepthStencilSnapshot Clone,Copy,Debug
 windows/core/src/depth_stencil_state.rs StencilFaceDescription Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/depth_stencil_state.rs StencilFaceState Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/device_refs.rs RefCounts Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/device_refs.rs RefHolder Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dirty_range.rs DirtyRange Clone,Copy,Debug,PartialEq,Eq,Default
 windows/core/src/dirty_rect.rs DirtyRect Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/display_mode.rs ModeRequest Clone,Copy,Debug,PartialEq,Eq
@@ -267,6 +271,7 @@ windows/d3d9/src/pixel_shader.rs PsUsage Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/platform/native.rs SurfaceDc Clone,Copy
 windows/d3d9/src/platform/win32/fullscreen.rs Rect Clone,Copy
 windows/d3d9/src/platform/win32/surface_dc.rs SurfaceDc Clone,Copy
+windows/d3d9/src/private_interface.rs FrontendHold Clone,Copy
 windows/d3d9/src/stage_bindings.rs TextureSwapDelta Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/surface.rs ImplicitKind Clone,Copy,PartialEq,Eq
 windows/d3d9/src/surface.rs SurfaceFlags Clone,Copy,Debug,Default,PartialEq,Eq
@@ -287,6 +292,8 @@ windows/tests/tests/e2e/bench_crossing.rs NarrowVertex Clone,Copy
 windows/tests/tests/e2e/bench_crossing.rs WideVertex Clone,Copy
 windows/tests/tests/e2e/draw.rs PaddedVertex Clone,Copy
 windows/tests/tests/e2e/points.rs PsizeVertex Clone,Copy
+windows/tests/tests/e2e/shared_index_pages.rs GiveUp Clone,Copy,PartialEq,Eq
+windows/tests/tests/e2e/shared_index_pages.rs Queued Clone,Copy,PartialEq,Eq
 windows/tests/tests/e2e/streams.rs PackedVertex Clone,Copy
 windows/tests/tests/e2e/texture_stages.rs PaddedVertex Clone,Copy
 windows/tests/tests/e2e/texture_stages.rs PosNormalTexVertex Clone,Copy

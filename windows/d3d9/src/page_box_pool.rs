@@ -15,13 +15,18 @@
 //! the whole process-wide lane, so a device that is still alive loses its
 //! parked boxes too (warm pages, not correctness).
 //!
-//! Pops run inside D3D9 calls (`DeviceInner::alloc_pagebox_capped` and
-//! texture staging creation); pushes run at lease retirement, under the
-//! device's retirement lock, and at texture release or Lock-rename.
+//! Pops run inside D3D9 calls (`DeviceInner::alloc_backing_capped`,
+//! `DeviceInner::alloc_upload_copy_capped` and texture staging creation);
+//! pushes run at lease retirement, under the device's retirement lock, and
+//! at texture release or Lock-rename.
 
 use std::sync::LazyLock;
 
-use mtld3d_core::{config::DEFAULT_PAGEBOX_POOL_CAP_BYTES, page_box_pool::PageBoxPool};
+use mtld3d_core::{
+    config::DEFAULT_PAGEBOX_POOL_CAP_BYTES,
+    page_box::{PageBox, PageSource},
+    page_box_pool::PageBoxPool,
+};
 
 /// The pool, at the default cap until a `Direct3DCreate9` applies `memory.pageboxPoolCapMB`.
 ///
@@ -29,7 +34,7 @@ use mtld3d_core::{config::DEFAULT_PAGEBOX_POOL_CAP_BYTES, page_box_pool::PageBox
 /// hands every box back for a plain drop, restoring the
 /// everything-through-the-allocator behaviour (the measured baseline
 /// arm of the warm-page A/B). Its staging comes from Lock memory, the
-/// source every `d3d9` box comes from. The first use is in a
+/// source of every whole-page box a `Lock` can return. The first use is in a
 /// `Direct3DCreate9`, after it made that source final.
 pub static PAGEBOX_POOL: LazyLock<PageBoxPool> = LazyLock::new(|| {
     PageBoxPool::with_source(
@@ -37,3 +42,18 @@ pub static PAGEBOX_POOL: LazyLock<PageBoxPool> = LazyLock::new(|| {
         crate::platform::lock_pages(),
     )
 });
+
+/// Check, in builds with debug assertions, that memory a `Lock` returns is Lock memory.
+///
+/// Called with the box behind every pointer handed to the program. A native
+/// host's guest can only address the range it named, and upload copies come
+/// from outside it. A packed buffer's copy comes from the platform's heap for
+/// those, which is that same range on a native host.
+pub fn debug_assert_lock_memory(pages: &PageBox) {
+    debug_assert!(
+        pages.is_from(crate::platform::lock_pages())
+            || crate::platform::packed_heap()
+                .is_some_and(|heap| pages.is_from(PageSource::Heap(heap))),
+        "a Lock returns memory that did not come from Lock memory"
+    );
+}

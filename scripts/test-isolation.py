@@ -21,9 +21,9 @@ MAKEFILE = Path(__file__).resolve().parent.parent / "Makefile"
 # Makefile, which `native-d3d` hands `-Wl,-exported_symbol` and the gate
 # checks the dylib against.
 NATIVE_EXPORTS = [
-    # The four upstream entry points.
+    # The five upstream entry points.
     "_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8",
-    "_mtld3d_set_lock_memory_source",
+    "_mtld3d_set_lock_memory_source", "_mtld3d_set_max_fps",
     # The MacBeth C hooks and the getters a hook reads its frame through.
     "_mtld3d_set_present_wait_hook", "_mtld3d_set_scene_color_requirements",
     "_mtld3d_set_present_hook", "_mtld3d_set_scene_hook",
@@ -1912,14 +1912,14 @@ class NativeExportGateTests(MakeTestCase):
 
     EXPORTS = NATIVE_EXPORTS
 
-    def test_the_four_upstream_exports_alone_do_not_pass(self):
-        upstream = self.EXPORTS[:4]
+    def test_the_five_upstream_exports_alone_do_not_pass(self):
+        upstream = self.EXPORTS[:5]
         self.assertEqual(len(self.gate(upstream, False)), len(self.EXPORTS) - len(upstream))
 
     def test_the_declared_exports_pass_silently(self):
         self.assertEqual(self.gate(self.EXPORTS, True), [])
 
-    def test_a_fifth_export_fails_naming_it(self):
+    def test_an_extra_export_fails_naming_it(self):
         lines = self.gate([*self.EXPORTS, "___CLASS_Mtld3dViewCursor"], False)
         self.assertEqual(lines, [f"native-export-gate: {self.dylib} exports ___CLASS_Mtld3dViewCursor, "
                                  "which is not one of " + " ".join(self.EXPORTS)])

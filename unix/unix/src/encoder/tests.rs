@@ -482,8 +482,8 @@ fn direct(wrapper: u64) -> BufferGpuState {
 /// its upload, so its release sends no backing through the retention intake,
 /// the one path that took the entry out before; its Private device buffer
 /// leaked on every release, and every DEFAULT buffer is recreated around a
-/// `Reset`. The destroy waits for the later of the frame that released the
-/// buffer and the last frame that drew with it.
+/// `Reset`. The destroy waits for the later of the submission the release
+/// names and the last one that used the buffer.
 #[test]
 fn a_released_staged_buffer_retires_its_device_buffer() {
     use mtld3d_core::ids::BufferId;
@@ -511,7 +511,7 @@ fn a_released_staged_buffer_retires_its_device_buffer() {
     assert_eq!(
         take_released_buffer(&mut cache, kept, 9).map(|entry| entry.seq),
         Some(9),
-        "a release after the last draw waits for its own frame"
+        "a release that names a later submission waits for it"
     );
     assert!(
         take_released_buffer(&mut cache, wrapped, 9).is_none(),
@@ -1500,6 +1500,57 @@ fn a_shared_texture_is_not_cleared_at_creation() {
         [0; 4],
         "the other render target is cleared"
     );
+    enc.shutdown_cleanup();
+}
+
+/// A depth texture a shader can sample records a creation clear, in every format it maps to.
+#[test]
+fn a_sampleable_depth_texture_is_cleared_at_creation() {
+    use std::sync::atomic::AtomicU64;
+
+    use mtld3d_shared::mtl::{TextureCreateFlags, TextureUsage};
+    use objc2::rc::autoreleasepool;
+
+    use crate::metal::TRANSPARENT_BLACK;
+
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        eprintln!("MTLCreateSystemDefaultDevice returned nil, skipping");
+        return;
+    };
+    let counters = [AtomicU64::new(0), AtomicU64::new(0)];
+    let (mut enc, record) = encoder_with_record(&device, &counters);
+    for (id, d3d_format, pixel_format) in [
+        (
+            0x8401,
+            mtld3d_types::D3DFMT_INTZ,
+            PixelFormat::Depth32FloatStencil8,
+        ),
+        (0x8402, mtld3d_types::D3DFMT_DF24, PixelFormat::Depth32Float),
+        (0x8403, mtld3d_types::D3DFMT_DF16, PixelFormat::Depth32Float),
+    ] {
+        let mut depth = texture_record(
+            id,
+            TextureCreateFlags::empty(),
+            TextureUsage::RENDER_TARGET | TextureUsage::DEPTH_STENCIL,
+        );
+        depth.d3d_format = d3d_format;
+        depth.pixel_format = pixel_format as u32;
+        let handle =
+            autoreleasepool(|_| enc.get_or_create_texture_record(&depth)).expect("a valid record");
+        assert_ne!(handle, 0, "{pixel_format:?} is created");
+        assert!(
+            autoreleasepool(|_| enc.texture_clears.commit(record.queue(), TRANSPARENT_BLACK))
+                .is_some(),
+            "{pixel_format:?} records a creation clear"
+        );
+        autoreleasepool(|_| enc.get_or_create_texture_record(&depth)).expect("a valid record");
+        assert!(
+            enc.texture_clears
+                .commit(record.queue(), TRANSPARENT_BLACK)
+                .is_none(),
+            "{pixel_format:?} is cleared once, not at each use"
+        );
+    }
     enc.shutdown_cleanup();
 }
 

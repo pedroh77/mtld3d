@@ -1,4 +1,4 @@
-use core::{ffi::c_void, mem::MaybeUninit, ops::DerefMut, ptr::NonNull};
+use core::{cell::Cell, ffi::c_void, mem::MaybeUninit, ops::DerefMut, ptr::NonNull};
 use std::{
     collections::VecDeque,
     sync::{
@@ -30,6 +30,8 @@ mod temporal;
 use mtld3d_core::{
     api_lock::{ApiGuard, ApiLock},
     back_buffer_ring::{BackBufferRing, BackBufferTextures},
+    buffer_backing::{BackingBinding, new_backing},
+    buffer_rename::{BufferMapMode, classify_map_mode},
     caps,
     config::Mtld3dConfig,
     convert::{
@@ -37,6 +39,8 @@ use mtld3d_core::{
         resolve_attrs_for_ff, resolve_attrs_for_vs, vertex_count,
     },
     departed_textures::DepartedTextures,
+    device_followers::{DeviceFollowers, Unfollowed},
+    device_refs::{DeviceRefs, RefHolder},
     dirty_rect::DirtyRect,
     dxso::{MAX_LINKED_INPUTS, VsSamplerKinds, operand_token_count},
     encoder_draw::{
@@ -48,8 +52,9 @@ use mtld3d_core::{
         FormatMapping, compute_mip_count, compute_mip_size, compute_volume_mip_count,
         is_dxt_format, linear_mip_size, linear_row_pitch, map_d3d_format, resolve_mip_levels,
     },
+    held_pages::{HeldPages, PageHolder},
     ids::{BufferId, ProgramId, TextureId},
-    page_box::PageBox,
+    page_box::{PAGE_SIZE, PageBox, PageSource},
     passes::BackbufferContents,
     perf::{
         ApiPerfState, ApiPerfStorage, ApiTimer, BindSubCategory, CycleAddTimer, CycleSetTimer,
@@ -65,6 +70,7 @@ use mtld3d_core::{
     },
     sampler_state::TEXTURE_LOD_SLOT,
     shader_constants::{int_bool_rows, window_in_range},
+    shared_pages::SharedPages,
     snapshot::SnapshotSection,
     streams::validate_stream_freq,
     texture_flags::TextureFlags,
@@ -123,10 +129,10 @@ use super::{
         ColorFillTarget, EncoderThread, FrameData, FrameInit, SubmitFence, TextureInfo,
         VbibWarmupEntry,
     },
-    index_buffer::{Direct3DIndexBuffer9, IndexBufferCreateInfo},
+    index_buffer::{Direct3DIndexBuffer9, IndexBufferCreateInfo, IndexBufferInner},
     null_out,
     pixel_shader::Direct3DPixelShader9,
-    private_interface::PrivateOps,
+    private_interface::{FrontendHold, PrivateOps},
     shader_bindings::{
         BOOL_CONSTANT_COUNT, CONSTANT_ROWS, INT_CONSTANT_ROWS, PS_FLOAT_CONSTANT_LIMIT,
         ShaderBindings,
@@ -164,7 +170,7 @@ const DEPTH_TRACE_TARGET: &str = "mtld3d::d3d9::depth";
 ///
 /// A plain device answers `E_NOINTERFACE` for `IID_IDirect3DDevice9Ex`, so a
 /// caller that follows COM never reaches past the base slots on one.
-static DIRECT3D_DEVICE9_VTBL: IDirect3DDevice9ExVtbl = IDirect3DDevice9ExVtbl {
+pub static DIRECT3D_DEVICE9_VTBL: IDirect3DDevice9ExVtbl = IDirect3DDevice9ExVtbl {
     base: IDirect3DDevice9Vtbl {
         query_interface: device_query_interface,
         add_ref: device_add_ref,
@@ -404,6 +410,15 @@ bitflags::bitflags! {
         /// `D3DERR_DEVICELOST`, so the D3D8 frontend reads this through the private
         /// interface ([`reset_was_blocked`]) to tell it from the rest.
         const RESET_BLOCKED = 1 << 11;
+        /// Set while nothing but `D3DPOOL_MANAGED` textures holds the device.
+        const HELD_BY_TEXTURES = 1 << 12;
+        /// Set once the device has ended and only its followers keep this memory.
+        ///
+        /// The encoder has shut down and the GPU is idle, so a call on a
+        /// follower records nothing, and what its release frees waits for no
+        /// frame. The backing of a buffer released while locked goes with this
+        /// memory.
+        const ENDED = 1 << 13;
     }
 }
 
@@ -634,8 +649,8 @@ pub struct DeviceInner {
     ///
     /// Mirrors `coherent_seq`'s sharing. The encoder `fetch_add`s on intake
     /// and `fetch_sub`s on drain; the API thread reads it in
-    /// `alloc_pagebox_capped` to cap retention before a rename burst
-    /// balloons PE-heap usage into 32-bit OOM territory.
+    /// `make_room_under_cap` to cap retention before a burst of renames or
+    /// of released buffers balloons PE-heap usage into 32-bit OOM territory.
     vbib_retained_bytes: Arc<AtomicU64>,
     /// Address-space watch state: this device's present-sampling counter and its watch thread.
     ///
@@ -676,17 +691,31 @@ pub struct DeviceInner {
     perf: ApiPerfStorage,
     /// Byte total of VB/IB retirement commands captured in the current frame.
     ///
+    /// Plus the lengths of the `Staged` buffers released with a backing (see
+    /// [`Self::retire_released_buffer`]).
+    ///
     /// Not yet handed to the encoder (and thus not yet in
     /// `vbib_retained_bytes`). Added to the shared total when reading the
     /// retention cap so the current frame's renames count immediately; reset
     /// to 0 at `stamp_and_swap` when the queue is handed off.
     pending_retention_bytes: u64,
+    /// Backings of `Staged` buffers released while locked, each with the frame of its release.
+    ///
+    /// Only the program can still use them, through the `Lock` pointer it was
+    /// given. They are freed once the GPU has retired that frame, or with this
+    /// memory when the release came after the device had ended.
+    released_while_locked: Vec<(HeldPages, u64)>,
+    /// The pages small dynamic index buffers share, and their slots that wait for the GPU.
+    ///
+    /// Boxed, so that the fields every draw reads stay as close together as without it.
+    shared_pages: Box<SharedPages>,
     /// Proactive retention cap in bytes.
     ///
     /// When `vbib_retained_bytes + pending_retention_bytes` reaches this,
-    /// `alloc_pagebox_capped` drains (and, if still over, mid-frame-submits +
-    /// GPU-waits) before allocating, bounding peak PE-heap retention. This is
-    /// the only bound on retained bytes; `0` removes it entirely.
+    /// `make_room_under_cap` drains (and, if still over, mid-frame-submits +
+    /// GPU-waits) before a rename or an upload allocates and before a vertex or
+    /// index buffer is created, bounding peak PE-heap retention. This is the
+    /// only bound on retained bytes; `0` removes it entirely.
     retention_cap_bytes: u64,
     /// The configuration of the `IDirect3D9` that created this device.
     ///
@@ -774,10 +803,15 @@ pub struct DeviceInner {
     /// A `Reset` compares its resolved interval against this, so one that
     /// does not move the pacing sends no thunk.
     layer_pacing: LayerPacing,
-    /// `Some(v)` if `IDirect3DDevice9::Reset` changed `PresentationInterval` since the last frame.
+    /// The frame limit in Hz the pacing is resolved with, `0` for none.
+    ///
+    /// `present.maxFps` until the native library's `mtld3d_set_max_fps` sets
+    /// another; a `Reset` keeps it.
+    max_fps: u32,
+    /// `Some(v)` if a `Reset` or a new frame limit changed the pacing since the last frame.
     ///
     /// Consumed by `stamp_and_swap` and applied by the encoder thread on the
-    /// first frame sent after the Reset, before that frame's own
+    /// first frame sent after the change, before that frame's own
     /// `nextDrawable`, matching the spec's "next Present" timing.
     pending_pacing: Option<LayerPacing>,
     /// The gamma ramp the application last set, identity until it sets one.
@@ -872,6 +906,14 @@ pub struct DeviceInner {
     /// the frame it hands over, under this device's own lock. A leaf mutex
     /// like `live_textures`.
     departed_textures: DepartedTextures,
+    /// Devices that only textures still hold, and that a texture left for this one.
+    ///
+    /// Such a device hands over no frame by itself, so this device has it
+    /// drop the departed textures when it hands over its own next frame. The
+    /// wrappers are leaked at teardown, so an entry may outlive its device.
+    left_devices: Vec<*mut c_void>,
+    /// Texture destroys recorded in `current_frame` for textures the application released.
+    unsent_texture_destroys: u32,
     /// Metal textures of standalone targets released after the device failed.
     ///
     /// A device whose failure is latched sends no frame again, so a retire
@@ -1800,17 +1842,26 @@ impl DeviceInner {
     ///
     /// Called from `vb_lock` / `ib_lock` rename paths, from the `Unlock` that
     /// ends a buffer's last open lock (for the backings renamed under it, see
-    /// `mtld3d_core::open_locks`), and from VB/IB release on refcount→0.
+    /// `mtld3d_core::open_locks`), and from the release of a VB/IB whose
+    /// backing has to outlive it.
     /// Drained into `FrameData` at `present()` and from there
     /// into the encoder's retention queue; destruction of the wrapped
     /// `MTLBuffer` + drop of the `PageBox` happens once
-    /// `coherent_seq >= last_submit_seq`.
+    /// `coherent_seq >= last_submit_seq`. On an ended device, whose shutdown
+    /// waited for the GPU, the `PageBox` just drops.
     pub fn queue_vbib_retention(
         &mut self,
         buffer_id: BufferId,
         page_box: PageBox,
         last_submit_seq: u64,
     ) {
+        if self.has_ended() {
+            return;
+        }
+        if page_box.slot().is_some() {
+            self.release_slot(page_box, last_submit_seq);
+            return;
+        }
         // Count locally so the retention cap sees this frame's renames
         // before the encoder intakes them into `vbib_retained_bytes`.
         // Reset at `stamp_and_swap` when the queue is handed off.
@@ -1823,23 +1874,84 @@ impl DeviceInner {
             });
     }
 
+    /// Give a slot of a shared page back, for the next buffer once the GPU is done with it.
+    ///
+    /// A page this empties takes the way of any other backing, under its own identity: the encoder
+    /// destroys the `MTLBuffer` over it, then the page is freed.
+    #[inline(never)]
+    fn release_slot(&mut self, slot: PageBox, last_submit_seq: u64) {
+        let retired = self.coherent_seq.load(Ordering::Acquire);
+        let (bytes, frame) = (&mut self.pending_retention_bytes, &mut self.current_frame);
+        self.shared_pages
+            .release(slot, last_submit_seq, retired, |id, page| {
+                retain_shared_page(bytes, frame, id, page);
+            });
+    }
+
+    /// Free the slots of shared pages the GPU has finished with.
+    fn reclaim_slots(&mut self) {
+        let retired = self.coherent_seq.load(Ordering::Acquire);
+        let (bytes, frame) = (&mut self.pending_retention_bytes, &mut self.current_frame);
+        self.shared_pages.reclaim(retired, |id, page| {
+            retain_shared_page(bytes, frame, id, page);
+        });
+    }
+
+    /// Share no more pages after a write past an index buffer's end; `true` for the first one.
+    pub const fn note_index_overrun(&mut self) -> bool {
+        self.shared_pages.note_overrun()
+    }
+
     /// Retire a released VB/IB: its CPU backing when it has one, its device buffer otherwise.
     ///
-    /// A buffer that still holds its backing goes through the retention
-    /// pipeline, which pairs the backing with the encoder's cache entry. A
-    /// `D3DPOOL_DEFAULT` `D3DUSAGE_WRITEONLY` buffer gave its backing up after
-    /// its upload, so nothing would reach that entry; the destroy op takes its
-    /// device buffer out instead, ordered after every draw that bound it.
+    /// A backing something may still use goes through the retention pipeline,
+    /// which pairs it with the encoder's cache entry. A buffer that has none,
+    /// freed at its release (`buffer_backing::frees_backing_at_release`) or
+    /// after its upload, leaves nothing to reach that entry; the destroy op
+    /// takes its device buffer out instead, ordered after every upload into
+    /// it and every draw that bound it. A `Staged` buffer always takes that
+    /// route: its backing may be packed, which no lease to native code holds,
+    /// so one released while locked is kept here.
+    ///
+    /// `backed_len` is the length of the backing a buffer had until its
+    /// release. Its device buffer waits for the last submission that used it,
+    /// and the length counts toward `memory.vbibRetentionCapMB` until then,
+    /// though the backing itself is free. `None`, for a buffer that gave its
+    /// backing up after an upload, counts nothing, and the device buffer
+    /// waits for the frame of the release as well.
+    ///
+    /// On an ended device nothing is counted and no destroy op is recorded:
+    /// the shutdown destroyed the device buffer.
     pub fn retire_released_buffer(
         &mut self,
         buffer_id: BufferId,
+        map_mode: BufferMapMode,
         backing: Option<PageBox>,
+        backed_len: Option<usize>,
         last_submit_seq: u64,
     ) {
-        match backing {
-            Some(page_box) => self.queue_vbib_retention(buffer_id, page_box, last_submit_seq),
-            None => self.push_control(crate::device::DestroyBufferOp { buffer_id }),
+        match (map_mode, backing) {
+            (BufferMapMode::Direct, Some(page_box)) => {
+                self.queue_vbib_retention(buffer_id, page_box, last_submit_seq);
+                return;
+            }
+            (BufferMapMode::Staged, Some(page_box)) => self.released_while_locked.push((
+                HeldPages::new(page_box, PageHolder::OpenLock),
+                self.current_seq,
+            )),
+            (_, None) => {}
         }
+        if self.has_ended() {
+            return;
+        }
+        let (after, counted) =
+            backed_len.map_or((self.current_seq, 0), |len| (last_submit_seq, len as u64));
+        self.pending_retention_bytes += counted;
+        self.push_control(crate::device::DestroyBufferOp {
+            buffer_id,
+            after,
+            counted,
+        });
     }
 
     /// Push an inline, op-stream-ordered `Staged` VB/IB dirty-range upload.
@@ -1976,6 +2088,13 @@ impl DeviceInner {
         for tex_id in self.departed_textures.take() {
             self.push_control(DestroyTextureOp { tex_id });
         }
+        self.unsent_texture_destroys = 0;
+        // Ahead of the swap: a `Reset` drops the frame that follows it, and an
+        // emptied page has to reach the encoder that wraps it.
+        self.reclaim_slots();
+        for left in core::mem::take(&mut self.left_devices) {
+            self.run_unlocked(drop_departed_textures, left);
+        }
         let mut frame = core::mem::replace(&mut self.current_frame, new_frame);
         // A `PresentationInterval` a Reset changed rides the first frame that
         // leaves the device after it, which is this one: the encoder applies it
@@ -2020,6 +2139,10 @@ impl DeviceInner {
         // `Unlock`. The encoder owns counting their `PageBox` bytes into the
         // shared `vbib_retained_bytes` at intake.
         self.pending_retention_bytes = 0;
+        if !self.released_while_locked.is_empty() {
+            let retired = self.coherent_seq.load(Ordering::Acquire);
+            self.released_while_locked.retain(|(_, seq)| *seq > retired);
+        }
         frame.set_no_present(no_present);
 
         let this_seq = self.current_seq;
@@ -2441,6 +2564,20 @@ impl DeviceInner {
         self.encoder.mid_frame_submit_for_retention(frame)
     }
 
+    /// Allocate the copy an upload of a VB/IB's written bytes reads, under the retention cap.
+    ///
+    /// The program never sees these pages, so they come from the global
+    /// allocator and leave the range a native host names for `Lock` pointers
+    /// to the memory that has to be in it. The pool keeps them apart from the
+    /// backings then, and the cap counts both.
+    pub fn alloc_upload_copy_capped(&mut self, logical_len: usize) -> Result<PageBox, i32> {
+        self.encoder.status()?;
+        let encoder = &self.encoder;
+        let parked = crate::page_box_pool::PAGEBOX_POOL
+            .acquire_copy_or_retire(logical_len, || encoder.maintain_pending());
+        self.alloc_capped(parked, PageSource::Global, logical_len)
+    }
+
     /// Allocate a rename backing under the VB/IB retention cap.
     ///
     /// Recycle-pool hit (popped again after a lease retirement pass when the
@@ -2452,46 +2589,155 @@ impl DeviceInner {
     /// always too late to be the fix. The one exception is the system-memory
     /// copy a resource gets at creation, which a create answers with
     /// `E_OUTOFMEMORY` as D3D9 does; a rename is never a creation.
-    pub fn alloc_pagebox_capped(&mut self, logical_len: usize) -> Result<PageBox, i32> {
+    pub fn alloc_backing_capped(&mut self, logical_len: usize) -> Result<PageBox, i32> {
         self.encoder.status()?;
         // Recycle-pool fast path: a hit is a warm, still-committed box of
         // the same padded size, allocates nothing, and therefore skips the
         // retention-cap check below (which exists to bound allocations).
         // A miss first retires what native code has finished with, which
         // parks it in the pool, and pops again (`acquire_or_retire`).
-        let pool = &*crate::page_box_pool::PAGEBOX_POOL;
         let encoder = &self.encoder;
-        if let Some(b) = pool.acquire_or_retire(logical_len, || encoder.maintain_pending()) {
+        let parked = crate::page_box_pool::PAGEBOX_POOL
+            .acquire_or_retire(logical_len, || encoder.maintain_pending());
+        self.alloc_capped(parked, crate::platform::lock_pages(), logical_len)
+    }
+
+    /// Allocate a rename backing for an index buffer: a slot of a shared page for a small one.
+    ///
+    /// `own_pages` for a buffer that may not share. A free slot allocates nothing and skips the
+    /// cap check, as a box from the recycle pool does.
+    pub fn alloc_index_backing_capped(
+        &mut self,
+        logical_len: usize,
+        own_pages: bool,
+    ) -> Result<PageBox, i32> {
+        if own_pages || !self.shared_pages.serves(logical_len) {
+            return self.alloc_backing_capped(logical_len);
+        }
+        self.encoder.status()?;
+        self.reclaim_slots();
+        if let Some(slot) = self.shared_pages.take(logical_len) {
+            return Ok(slot);
+        }
+        self.make_room_under_cap()?;
+        if let Some(slot) = self.shared_slot(logical_len) {
+            return Ok(slot);
+        }
+        self.alloc_backing_capped(logical_len)
+    }
+
+    /// Zeroed memory for the CPU copy of a new index buffer; `None` when the allocation fails.
+    ///
+    /// The one allocation of a buffer create that may fail, which the create answers with
+    /// `E_OUTOFMEMORY`.
+    fn new_index_backing(
+        &mut self,
+        map_mode: BufferMapMode,
+        logical_len: usize,
+    ) -> Option<PageBox> {
+        if matches!(map_mode, BufferMapMode::Direct)
+            && let Some(mut slot) = self.shared_slot(logical_len)
+        {
+            slot.zero_logical();
+            return Some(slot);
+        }
+        new_backing(
+            crate::platform::lock_pages(),
+            crate::platform::packed_heap(),
+            map_mode,
+            logical_len,
+        )
+    }
+
+    /// A slot of a shared page for an index buffer, from a new page when the others are full.
+    ///
+    /// `None` for a buffer that does not share, and when there is no memory for a page. Emptied
+    /// pages of a `Lock` memory source are parked in the recycle pool, so one of those serves
+    /// first.
+    fn shared_slot(&mut self, logical_len: usize) -> Option<PageBox> {
+        if !self.shared_pages.serves(logical_len) {
+            return None;
+        }
+        self.reclaim_slots();
+        if let Some(slot) = self.shared_pages.take(logical_len) {
+            return Some(slot);
+        }
+        let parked = match crate::platform::lock_pages() {
+            PageSource::Heap(_) => crate::page_box_pool::PAGEBOX_POOL.acquire(PAGE_SIZE),
+            PageSource::Global => None,
+        };
+        let page = self.shared_pages.add_page(logical_len, parked)?;
+        self.push_buffer_warmup(VbibWarmupEntry {
+            buffer_id: page.id,
+            backing_ptr: page.address as u64,
+            backing_len: PAGE_SIZE as u64,
+            backing_generation: page.generation,
+            map_mode: BufferMapMode::Direct,
+        });
+        self.shared_pages.take(logical_len)
+    }
+
+    /// Bytes of vertex and index backings given up that the GPU may still read.
+    fn retained_bytes(&self) -> u64 {
+        self.vbib_retained_bytes.load(Ordering::Acquire)
+            + self.pending_retention_bytes
+            + self.shared_pages.waiting_bytes()
+    }
+
+    /// Bring the retained bytes below the cap before an allocation.
+    ///
+    /// Drains what has retired (cheap) and, if still over, forces a mid-frame submit and a GPU
+    /// wait so this frame's renames can retire and free. Bounds peak PE-heap retention well below
+    /// the OOM cliff.
+    #[inline]
+    fn make_room_under_cap(&mut self) -> Result<(), i32> {
+        if self.retention_cap_bytes == 0 || self.retained_bytes() < self.retention_cap_bytes {
+            return Ok(());
+        }
+        self.wait_for_room_under_cap()
+    }
+
+    /// Bring the retained bytes below the cap before a buffer create.
+    ///
+    /// A released buffer counts whether or not it was ever written, so a frame that only creates
+    /// and releases buffers reaches no other check. The release itself cannot submit: it also
+    /// runs while the device swaps its bindings and while it ends. A failed device is over its
+    /// cap for good, and its create answers as it does below the cap.
+    #[inline]
+    fn make_room_for_new_buffer(&mut self) {
+        let _room = self.make_room_under_cap();
+    }
+
+    #[inline(never)]
+    fn wait_for_room_under_cap(&mut self) -> Result<(), i32> {
+        self.perf.state_mut().bump_retention_cap_drain();
+        self.drain_retention_now()?;
+        self.reclaim_slots();
+        if self.retained_bytes() < self.retention_cap_bytes {
+            return Ok(());
+        }
+        self.perf.state_mut().bump_retention_cap_submit();
+        self.mid_frame_submit_for_retention()
+    }
+
+    /// The box the pool had parked, else a fresh one from `source` once the cap leaves room.
+    fn alloc_capped(
+        &mut self,
+        parked: Option<PageBox>,
+        source: PageSource,
+        logical_len: usize,
+    ) -> Result<PageBox, i32> {
+        if let Some(b) = parked {
             self.perf.state_mut().bump_vbib_pool_hit();
             return Ok(b);
         }
-        if pool.enabled() {
+        if crate::page_box_pool::PAGEBOX_POOL.enabled() {
             // Misses count only while the pool is on, so the A/B baseline
             // arm reads hit=0 miss=0 rather than all-miss.
             self.perf.state_mut().bump_vbib_pool_miss();
         }
-        // Before allocating, if live VB/IB retention is at the cap, drain
-        // retired backings (cheap) and, if still over, force a mid-frame
-        // submit + GPU-wait so this frame's renames can retire and free.
-        // Bounds peak PE-heap retention well below the OOM cliff.
-        if self.retention_cap_bytes != 0 {
-            let retained =
-                self.vbib_retained_bytes.load(Ordering::Acquire) + self.pending_retention_bytes;
-            if retained >= self.retention_cap_bytes {
-                self.perf.state_mut().bump_retention_cap_drain();
-                self.drain_retention_now()?;
-                let after =
-                    self.vbib_retained_bytes.load(Ordering::Acquire) + self.pending_retention_bytes;
-                if after >= self.retention_cap_bytes {
-                    self.perf.state_mut().bump_retention_cap_submit();
-                    self.mid_frame_submit_for_retention()?;
-                }
-            }
-        }
-        Ok(PageBox::new_uninit_in(
-            crate::platform::lock_pages(),
-            logical_len,
-        ))
+        self.make_room_under_cap()?;
+        Ok(PageBox::new_uninit_in(source, logical_len))
     }
 
     /// Swap in a fresh frame and send the full op list to the encoder.
@@ -2668,6 +2914,123 @@ impl DeviceInner {
         self.encoder.shutdown()
     }
 
+    /// Whether the device has ended and is kept for the objects the application holds.
+    pub const fn has_ended(&self) -> bool {
+        self.flags.contains(DeviceFlags::ENDED)
+    }
+
+    /// Leave of a released device what the objects the application still holds read.
+    ///
+    /// The Metal objects are gone, so no handle names one, and the latched end
+    /// refuses every call that would reach native code. An application may
+    /// never release those objects, once per device it recreates, so what takes
+    /// address space goes here: the watch thread, the upload snapshots, the
+    /// backings of buffers released while locked, whose frames have all retired,
+    /// the shared pages no held index buffer lies in, and the open frame. The
+    /// encoder's shutdown freed its recording storage.
+    fn end_for_followers(&mut self) {
+        self.flags.insert(DeviceFlags::ENDED);
+        self.encoder.record_end();
+        self.mem_watch.stop();
+        self.released_while_locked = Vec::new();
+        *self.shared_pages = SharedPages::new(None);
+        self.upload_snapshots =
+            mtld3d_core::upload_snapshot::UploadSnapshots::new(PageSource::Global);
+        self.back_buffers = BackBufferRing::new(VecDeque::new());
+        self.set_depth_stencil_handle(MetalHandle::NULL);
+        self.device_handle = MetalHandle::NULL;
+        self.record_handle = DeviceRecordHandle::NULL;
+        self.view_handle = MetalHandle::NULL;
+        self.layer_handle = MetalHandle::NULL;
+        self.current_frame = self.fresh_frame();
+    }
+
+    /// Detach every live texture from this device, and count those the application holds.
+    ///
+    /// They outlive the device's memory when the application released the
+    /// device to zero over the references they hold, or made them on the ended
+    /// device. A detached one answers for itself, and
+    /// `rehydrate_for_device` repoints it on its first bind under the next
+    /// device.
+    /// A read back queued into a texture's staging rides this device's
+    /// frames, so it settles first: a detached texture frees its staging
+    /// with no device to wait on, and the last reference to one can be a
+    /// binding or an open recording released next, before a shutdown waits
+    /// for the GPU.
+    fn detach_live_textures(&mut self) -> usize {
+        let live: Vec<*mut TextureInner> = self
+            .live_textures
+            .lock()
+            .expect("live_textures mutex poisoned")
+            .values()
+            .copied()
+            .collect();
+        let mut held = 0;
+        for ti_ptr in live {
+            // SAFETY: entries in `live_textures` are removed on `TextureInner`
+            // drop, and nothing between the list above and this loop releases a
+            // texture, so the pointer is live for this iteration.
+            let ti = unsafe { &mut *ti_ptr };
+            held += usize::from(ti.is_held_by_application());
+            ti.settle_all_readbacks_on(self);
+            ti.detach_from_device();
+        }
+        self.live_textures
+            .lock()
+            .expect("live_textures mutex poisoned")
+            .clear();
+        held
+    }
+
+    /// Release every binding, and what an open `BeginStateBlock` recording holds.
+    ///
+    /// A device-internal reference can be the last one on its object, whose
+    /// finalization still reaches this device, so no borrow of the device
+    /// spans two of the steps.
+    fn release_bindings(device: *mut Self) {
+        let device = || Self::from_ptr(device as u64);
+        device().recording_state_block = None;
+        // The plane retires through the same queue as the surfaces below,
+        // ahead of the flush that delivers them.
+        device().release_depth_plane();
+        device().release_temporal_resources();
+        device().bound_rt_mut().teardown();
+        device().bound_buffers_mut().teardown();
+        device().stage_bindings_mut().teardown();
+        device().teardown_vertex_textures();
+        device().replace_vertex_decl(core::ptr::null_mut());
+    }
+
+    /// Finalize the implicit surfaces the application does not hold.
+    ///
+    /// `surface_release` never finalizes one, so this is where its
+    /// `SurfaceInner` drops, releasing any `SetPrivateData(D3DSPD_IUNKNOWN)`
+    /// object exactly at device destroy (per the D3D9 device-destroy
+    /// contract). After [`Self::release_bindings`], which only takes the
+    /// implicit surfaces' private references. One the application released
+    /// the device to zero over stays in its slot, so the calls it still makes
+    /// find it, and goes with this memory. The implicit swapchain carries no
+    /// private data, so its shell is left leaked like the device wrapper.
+    fn finalize_unheld_implicit_surfaces(&mut self) {
+        let slots = self
+            .implicit_back_buffers
+            .iter_mut()
+            .chain([&mut self.implicit_depth_stencil]);
+        let mut unheld = Vec::new();
+        for slot in slots {
+            // SAFETY: each slot is `0` or a live implicit-surface wrapper this
+            // device created.
+            if !unsafe { crate::surface::implicit_surface_is_held(*slot) } {
+                unheld.push(core::mem::take(slot));
+            }
+        }
+        for implicit in unheld {
+            // SAFETY: as above; taken from its slot, so finalized once, the
+            // application holding no reference.
+            unsafe { crate::surface::finalize_implicit_surface(implicit) };
+        }
+    }
+
     pub fn encoder_status(&self) -> Result<(), i32> {
         self.recording_status()?;
         self.encoder.status()
@@ -2839,6 +3202,77 @@ impl DeviceInner {
         self.departed_textures.note(id);
     }
 
+    /// Record the destroy of a texture the application released.
+    pub fn push_texture_destroy(&mut self, tex_id: TextureId) {
+        self.push_control(DestroyTextureOp { tex_id });
+        self.unsent_texture_destroys += 1;
+    }
+
+    /// Give back the reference of a texture that moved here from the device `left`.
+    ///
+    /// Runs under this device's lock, so it never waits for the other's: the
+    /// count is atomic, and a release that ends that device, or that is not a
+    /// managed texture's, waits until this device's lock is released. `left`
+    /// is null for a texture that held none, a no-op.
+    pub fn give_back_left_reference(&mut self, left: *mut c_void, holder: RefHolder) {
+        if left.is_null() {
+            return;
+        }
+        // SAFETY: the reference given back here kept the `Direct3DDevice9`
+        // live, and its shell is never freed.
+        let device = unsafe { &*left.cast::<Direct3DDevice9>() };
+        let hidden = device.hidden.load(Ordering::Acquire);
+        match holder {
+            RefHolder::Other => self.run_unlocked(release_left_device, left),
+            RefHolder::ManagedTexture if device.refs.give_back_unless_last(hidden) => {
+                if device.refs.counts().held_by_textures_only(hidden)
+                    && !self.left_devices.contains(&left)
+                {
+                    self.left_devices.push(left);
+                }
+            }
+            RefHolder::ManagedTexture => self.run_unlocked(release_left_device_managed, left),
+        }
+    }
+
+    /// Run `work` on another device's wrapper once this thread holds no lock of this device.
+    ///
+    /// At once on a device without a lock.
+    fn run_unlocked(&self, work: fn(usize), on: *mut c_void) {
+        match self.api_lock {
+            Some(lock) => lock.after_leave(work, on as usize),
+            None => work(on as usize),
+        }
+    }
+
+    /// Let go of the display, the window and unused memory; only textures hold the device now.
+    ///
+    /// Runs at every release that leaves it so. The first sends what the
+    /// frame recorded, the destroys of everything released before the device
+    /// among it, since the application may never present here again. The
+    /// destroys of textures released later go out in batches.
+    fn settle_for_textures(&mut self) {
+        let first = !self.flags.contains(DeviceFlags::HELD_BY_TEXTURES);
+        if first {
+            self.flags.insert(DeviceFlags::HELD_BY_TEXTURES);
+            self.leave_fullscreen(&mtld3d_core::fullscreen_log::LeaveReason::HeldByTexturesOnly);
+            let device = std::ptr::from_mut::<Self>(self);
+            self.cursor().yield_window(device);
+        }
+        if first
+            || self.departed_textures.is_pending()
+            || self.unsent_texture_destroys >= UNSENT_DESTROY_BATCH
+        {
+            self.send_texture_destroys();
+        }
+    }
+
+    /// Submit the open frame and wait until the storage it destroys is free.
+    fn send_texture_destroys(&mut self) {
+        // A failed device sends nothing; its final `Release` frees what it holds.
+        let _sent = self.mid_frame_submit_for_retention();
+    }
+
     /// Retire a standalone colour target's Metal textures.
     ///
     /// The encoder destroys them once the GPU is past every pass that names
@@ -2867,6 +3301,8 @@ impl DeviceInner {
     }
 
     /// File the non-null `handles` for the final `Release` to destroy.
+    ///
+    /// After it, on an ended device, they are destroyed here.
     #[cold]
     fn keep_retired_while_failed(&mut self, handles: &[MetalHandle<MTLTextureKind>]) {
         self.retired_while_failed.extend(
@@ -2875,6 +3311,9 @@ impl DeviceInner {
                 .filter(|handle| !handle.is_null())
                 .map(|handle| handle.raw()),
         );
+        if self.has_ended() {
+            destroy_textures(&core::mem::take(&mut self.retired_while_failed));
+        }
     }
 
     /// Keep the storage of a texture that moved back before its departure was drained.
@@ -3575,8 +4014,25 @@ impl DeviceInner {
     /// divided interval keeps the vsync request and moves the ceiling, and a
     /// fullscreen `Reset` that changes only the requested refresh rate moves
     /// the mode rate alone, so the comparison is over all three.
-    pub const fn queue_pacing_change(&mut self, pacing: LayerPacing) {
+    const fn queue_pacing_change(&mut self, pacing: LayerPacing) {
         self.pending_pacing = mtld3d_core::present::queued_pacing(self.layer_pacing, pacing);
+    }
+
+    /// The frame limit in Hz the device paces with, `0` for none.
+    pub const fn max_fps(&self) -> u32 {
+        self.max_fps
+    }
+
+    /// Take `max_fps` as the frame limit and queue the pacing it makes with the present parameters.
+    ///
+    /// A device without a layer only keeps the limit, for the attach a later
+    /// `Reset` makes.
+    pub fn pace_with(&mut self, max_fps: u32) {
+        self.max_fps = max_fps;
+        if !self.layer_handle.is_null() {
+            let pacing = resolve_layer_pacing(&self.present_params, max_fps, &self.config);
+            self.queue_pacing_change(pacing);
+        }
     }
 
     /// Drive the encoder thread to run `reset_cleanup`.
@@ -3984,14 +4440,43 @@ pub struct DeviceCreateInfo {
     pub initial_flags: DeviceFlags,
 }
 
+/// How many destroys a device only textures hold records before it sends them.
+const UNSENT_DESTROY_BATCH: u32 = 16;
+
 #[repr(C)]
 pub struct Direct3DDevice9 {
     vtbl: *const IDirect3DDevice9Vtbl,
-    refcount: u32,
+    refs: DeviceRefs,
+    /// How many of `refs` the D3D8 frontend holds for itself, as it last said; 0 for D3D9.
+    ///
+    /// Read by a texture's move under another device's lock.
+    hidden: AtomicU32,
+    /// What the D3D8 frontend last said it holds; `None` for D3D9.
+    frontend: Cell<Option<FrontendHold>>,
+    /// The lock of `inner`, readable without it: another thread may be ending the device.
+    api_lock: Option<&'static ApiLock>,
+    /// The objects the application holds that read `inner`; every child but the textures.
+    ///
+    /// Once the device has ended, the last of them frees `inner`.
+    followers: DeviceFollowers,
     inner: *mut DeviceInner,
 }
 
 impl Direct3DDevice9 {
+    /// Act on a release that may have left nothing but managed textures holding the device.
+    ///
+    /// An application that recreates its device may keep those textures for
+    /// the next one. The device works on, but the display and the window are
+    /// the next device's to take. `hidden` is how many references the D3D8
+    /// frontend holds for itself, which keep no application interested.
+    fn note_release(&self, hidden: u32) {
+        if self.refs.counts().held_by_textures_only(hidden) {
+            self.inner().settle_for_textures();
+        } else {
+            self.inner().flags.remove(DeviceFlags::HELD_BY_TEXTURES);
+        }
+    }
+
     pub fn new(mut info: DeviceCreateInfo) -> Self {
         info.encoder
             .reuse_recording_storage(&mut info.current_frame);
@@ -4019,6 +4504,9 @@ impl Direct3DDevice9 {
             );
         }
 
+        let api_lock: Option<&'static ApiLock> =
+            (info.creation_behavior_flags & mtld3d_types::D3DCREATE_MULTITHREADED != 0)
+                .then(|| &*Box::leak(Box::new(ApiLock::new())));
         let inner = Box::into_raw(Box::new(DeviceInner {
             device_handle: info.device_handle,
             record_handle: info.record_handle,
@@ -4054,8 +4542,7 @@ impl Direct3DDevice9 {
             creation_device_type: info.creation_device_type,
             creation_behavior_flags: info.creation_behavior_flags,
             creation_focus_window: info.creation_focus_window,
-            api_lock: (info.creation_behavior_flags & mtld3d_types::D3DCREATE_MULTITHREADED != 0)
-                .then(|| &*Box::leak(Box::new(ApiLock::new()))),
+            api_lock,
             present_params: info.present_params,
             implicit_swapchain: 0,
             implicit_back_buffers: Vec::new(),
@@ -4073,7 +4560,10 @@ impl Direct3DDevice9 {
             current_seq: 1,
             perf: ApiPerfStorage::new(),
             pending_retention_bytes: 0,
+            released_while_locked: Vec::new(),
+            shared_pages: Box::new(SharedPages::new(crate::platform::packed_heap())),
             retention_cap_bytes: info.config.vbib_retention_cap_bytes,
+            max_fps: info.config.present_max_fps,
             config: info.config,
             point_size: info.render_states[D3DRS_POINTSIZE as usize],
             render_states: info.render_states,
@@ -4128,10 +4618,13 @@ impl Direct3DDevice9 {
             scene_hook_camera: None,
             live_textures: Mutex::new(rustc_hash::FxHashMap::default()),
             departed_textures: DepartedTextures::default(),
+            left_devices: Vec::new(),
+            unsent_texture_destroys: 0,
             retired_while_failed: Vec::new(),
             upload_redirty: Arc::new(RedirtyQueue::new()),
+            // The program never sees a snapshot, so its chunks are not Lock memory.
             upload_snapshots: mtld3d_core::upload_snapshot::UploadSnapshots::new(
-                crate::platform::lock_pages(),
+                PageSource::Global,
             ),
             snapshot_dirty: SnapshotDirty::all(),
             snapshot_cache: ApiSnapshotCache::EMPTY,
@@ -4143,16 +4636,30 @@ impl Direct3DDevice9 {
         }));
         Self {
             vtbl: &raw const DIRECT3D_DEVICE9_VTBL.base,
-            refcount: 1,
+            api_lock,
+            refs: DeviceRefs::new(),
+            hidden: AtomicU32::new(0),
+            frontend: Cell::new(None),
+            followers: DeviceFollowers::new(),
             inner,
         }
     }
 
+    /// Whether the last `Release` ran: the shell is left, the inner is gone or ended.
+    ///
+    /// The count reaches zero under the API lock, before the teardown starts,
+    /// so a caller that holds the lock and reads false has a live inner.
+    pub fn is_released(&self) -> bool {
+        self.refs.counts().total == 0
+    }
+
     pub fn inner(&self) -> &'static mut DeviceInner {
         // SAFETY: `self.inner` was installed by `Self::new` as a
-        // `Box::into_raw` and is dropped only in `device_release` at
-        // refcount zero, so it stays live for every live wrapper
-        // reference.
+        // `Box::into_raw`. `release_reference` drops it at refcount zero
+        // when no object the application holds follows the device, and
+        // `device_wrapper_unfollow` with the last follower otherwise. So it
+        // is live for a caller that holds a reference on the device, or
+        // that runs for an object that follows it.
         unsafe { &mut *self.inner }
     }
 
@@ -4163,17 +4670,6 @@ impl Direct3DDevice9 {
     /// reference across the resource's lifetime.
     pub const fn inner_ptr(&self) -> *mut DeviceInner {
         self.inner
-    }
-
-    /// COM `AddRef` on the device wrapper, taken on a child object's behalf.
-    ///
-    /// Bumps the wrapper refcount directly; access is exclusive (D3D9 objects
-    /// are single-threaded, or serialised by the device `ApiLock` under
-    /// `D3DCREATE_MULTITHREADED`), so this matches `device_add_ref`'s effect
-    /// without routing another module through the vtable thunk.
-    pub const fn add_ref_self(&mut self) -> u32 {
-        self.refcount += 1;
-        self.refcount
     }
 }
 
@@ -4202,8 +4698,8 @@ impl DeviceInner {
     /// The device's API lock as the pointer a texture keeps; null without the multithreaded flag.
     ///
     /// The lock is leaked at creation, so the pointer stays valid after this
-    /// device is gone; a `D3DPOOL_MANAGED` texture that outlives the device
-    /// keeps entering it.
+    /// device is gone; a texture the application kept past a forced final
+    /// `Release` keeps entering it.
     pub fn api_lock_ptr(&self) -> *mut ApiLock {
         self.api_lock.map_or(core::ptr::null_mut(), |lock| {
             core::ptr::from_ref(lock).cast_mut()
@@ -4825,23 +5321,20 @@ fn copy_user_memory(
 /// Every `IDirect3DDevice9` entry point binds this as its first statement,
 /// ahead of its `ApiTimer`, so the timer's drop runs under the lock and a
 /// wait for the lock counts as API time, which is what the app pays. The
-/// shell is leaked at teardown and its inner is not, so a refcount of zero
-/// means there is no inner to read: a `Release` past zero, like a null
-/// `this`, gets the no-op guard. A texture reaches the lock through the
-/// pointer it carries instead ([`crate::com_ref::ComChild::enter_api_lock`]),
-/// because a managed one can be called while the device is in its final
-/// `Release` or gone. The unflagged fast path is a null test, a refcount
-/// load, one pointer chase and a discriminant test.
+/// lock is read from the shell, which is leaked at teardown as the lock is,
+/// so a caller that waited for the device's final `Release` finds the count
+/// at zero under it. A null `this` gets the no-op guard. A texture reaches
+/// the lock through the pointer it carries instead
+/// ([`crate::com_ref::ComChild::enter_api_lock`]), because one the
+/// application kept past a forced final `Release` has no device to ask. The
+/// unflagged fast path is a null test, a load and a discriminant test.
 #[inline]
 pub fn device_api_lock(this: *mut c_void) -> ApiGuard {
     // SAFETY: vtable thunk; `this` is *mut Direct3DDevice9 per IDirect3DDevice9 ABI.
     let Some(obj) = (unsafe { InPtr::<Direct3DDevice9>::opt(this) }) else {
         return ApiGuard::NOOP;
     };
-    if obj.refcount == 0 {
-        return ApiGuard::NOOP;
-    }
-    let Some(lock) = obj.inner().api_lock else {
+    let Some(lock) = obj.api_lock else {
         return ApiGuard::NOOP;
     };
     // SAFETY: the lock was leaked at device creation and lives for the rest
@@ -4859,12 +5352,31 @@ pub fn device_api_lock(this: *mut c_void) -> ApiGuard {
 /// `Device` bucket is bumped in parallel under one `rdtsc()` delta.
 #[inline]
 pub fn device_timer(this: *mut c_void, sub: DeviceSubCategory) -> ApiTimer {
+    ApiTimer::start_device(perf_storage(this), sub)
+}
+
+/// The counters of the device `this`; none for one that has ended, which this reports.
+///
+/// Every timed entry point starts here, before it reads the device's memory,
+/// so a call on a device the application has released is named in the log
+/// ahead of whatever that memory holds by then. The count is in the shell,
+/// next to the lock the entry point has just read.
+#[inline]
+fn perf_storage<'a>(this: *mut c_void) -> Option<&'a ApiPerfStorage> {
     // SAFETY: vtable thunk; `this` is *mut Direct3DDevice9 per IDirect3DDevice9 ABI.
-    let storage = (unsafe { InPtr::<Direct3DDevice9>::opt(this) }).and_then(|obj| {
-        // SAFETY: the entry point holds the API lock and the device is live at timer entry.
-        unsafe { DeviceInner::perf_storage_of(obj.inner) }
-    });
-    ApiTimer::start_device(storage, sub)
+    let obj = unsafe { InPtr::<Direct3DDevice9>::opt(this) }?;
+    if obj.is_released() {
+        warn_call_after_end();
+        return None;
+    }
+    // SAFETY: the entry point holds the API lock and the device is live at timer entry.
+    unsafe { DeviceInner::perf_storage_of(obj.inner) }
+}
+
+#[cold]
+fn warn_call_after_end() {
+    mtld3d_shared::log_once_warn!(target: LOG_TARGET,
+        "the application called a device it had released to zero");
 }
 
 /// Same shape as `device_timer` but for entry points whose `DeviceSubCategory` would be `Bind`.
@@ -4875,12 +5387,7 @@ pub fn device_timer(this: *mut c_void, sub: DeviceSubCategory) -> ApiTimer {
 /// `BindSubCategory` in one pass.
 #[inline]
 fn bind_timer(this: *mut c_void, sub: BindSubCategory) -> ApiTimer {
-    // SAFETY: vtable thunk; `this` is *mut Direct3DDevice9 per IDirect3DDevice9 ABI.
-    let storage = (unsafe { InPtr::<Direct3DDevice9>::opt(this) }).and_then(|obj| {
-        // SAFETY: the entry point holds the API lock and the device is live at timer entry.
-        unsafe { DeviceInner::perf_storage_of(obj.inner) }
-    });
-    ApiTimer::start_bind(storage, sub)
+    ApiTimer::start_bind(perf_storage(this), sub)
 }
 
 /// Pointer the Draw-internal `CycleAddTimer` for the snapshot phase writes into.
@@ -5040,6 +5547,7 @@ extern "system" fn device_query_interface(
             PrivateOps {
                 reset_was_blocked,
                 create_image_surface,
+                frontend_released,
                 ..PrivateOps::child(device_api_lock)
             },
         )
@@ -5054,36 +5562,48 @@ extern "system" fn device_add_ref(this: *mut c_void) -> u32 {
     // preserve that crash semantic so refcount miscounts surface as a
     // null-deref rather than silent corruption.
     // SAFETY: IDirect3DDevice9 IUnknown thunk; D3D9 ABI guarantees `this` is *mut Direct3DDevice9.
-    let mut wrap = unsafe { VtableThis::<Direct3DDevice9>::new(this) };
-    let obj: &mut Direct3DDevice9 = &mut wrap;
-    obj.refcount += 1;
-    obj.refcount
+    let device = unsafe { VtableThis::<Direct3DDevice9>::new(this) };
+    device.refs.take(RefHolder::Other)
 }
 
 extern "system" fn device_release(this: *mut c_void) -> u32 {
+    let _api = device_api_lock(this);
+    // SAFETY: vtable thunk; `this` is *mut Direct3DDevice9 per IDirect3DDevice9 ABI.
+    if unsafe { InPtr::<Direct3DDevice9>::opt(this) }.is_some_and(|obj| obj.is_released()) {
+        mtld3d_shared::log_once_warn!(target: LOG_TARGET,
+            "the application released a device again that it had released to zero");
+    }
+    release_reference(this, RefHolder::Other)
+}
+
+/// Give back `holder`'s reference on the device `this`, which ends with its last one.
+fn release_reference(this: *mut c_void, holder: RefHolder) -> u32 {
     let _api = device_api_lock(this);
     // A stray Release of a device an earlier final Release tore down is the
     // no-op the refcount guard below makes it, and is not timed: the timer
     // reads the device's counters, which went with it.
     // SAFETY: vtable thunk; `this` is *mut Direct3DDevice9 per IDirect3DDevice9 ABI.
-    let live = unsafe { InPtr::<Direct3DDevice9>::opt(this) }.is_some_and(|obj| obj.refcount != 0);
+    let live = unsafe { InPtr::<Direct3DDevice9>::opt(this) }.is_some_and(|obj| !obj.is_released());
     let _timer = live.then(|| device_timer(this, DeviceSubCategory::Misc));
     // SAFETY: D3D9 Release — same contract as AddRef above; null `this` is UB
     // per spec.
     // SAFETY: IDirect3DDevice9 IUnknown thunk; D3D9 ABI guarantees `this` is *mut Direct3DDevice9.
-    let mut wrap = unsafe { VtableThis::<Direct3DDevice9>::new(this) };
-    let obj: &mut Direct3DDevice9 = &mut wrap;
+    let wrap = unsafe { VtableThis::<Direct3DDevice9>::new(this) };
+    let obj: &Direct3DDevice9 = &wrap;
     // Defensive against a stray double-Release. The wrapper shell is
     // intentionally leaked at teardown (below) rather than freed, so this read
     // stays valid; an over-release on an already-torn-down device is then a
     // no-op returning 0 instead of underflowing the refcount and dereferencing
     // freed memory. A stray double-Release can drive the refcount past zero;
     // D3D9 tolerates Release-past-zero.
-    if obj.refcount == 0 {
+    let Some(left) = obj.refs.give_back(holder) else {
         return 0;
+    };
+    let rc = left.total;
+    // The D3D8 frontend, once it has spoken, says itself what each release left.
+    if rc != 0 && obj.hidden.load(Ordering::Acquire) == 0 {
+        obj.note_release(0);
     }
-    obj.refcount -= 1;
-    let rc = obj.refcount;
     if rc == 0 {
         // Snapshot handles + parent pointer before tearing down DeviceInner —
         // the Metal destroy + parent Release both need fields that live inside
@@ -5098,30 +5618,7 @@ extern "system" fn device_release(this: *mut c_void) -> u32 {
         // must not rebuild what the steps below destroy.
         device_inner.flags.insert(DeviceFlags::RELEASING);
 
-        // D3DPOOL_MANAGED textures the game still holds outlive this device.
-        // Their `device_inner`/`device_handle` are about to dangle. Zero
-        // them out so accessor sites detect "between devices" and bail
-        // safely; `rehydrate_for_device` will repoint on first bind under
-        // the next device.
-        // A read back queued into a texture's staging rides this device's
-        // frames, so it settles first: a detached texture frees its staging
-        // with no device to wait on, and the last reference to one can be an
-        // open recording released below, before the shutdown waits for the GPU.
-        let live: Vec<*mut crate::texture::TextureInner> = device_inner
-            .live_textures
-            .lock()
-            .expect("live_textures mutex poisoned")
-            .values()
-            .copied()
-            .collect();
-        for ti_ptr in live {
-            // SAFETY: entries in `live_textures` are removed on `TextureInner`
-            // drop, and nothing between the snapshot above and this loop
-            // releases a texture, so the pointer is live for this iteration.
-            let ti = unsafe { &mut *ti_ptr };
-            ti.settle_all_readbacks_on(&mut device_inner);
-            ti.detach_from_device();
-        }
+        let held_textures = device_inner.detach_live_textures();
         let mut params = DestroyCommandQueueParams {
             device_handle: device_inner.device_handle,
             record_handle: device_inner.record_handle,
@@ -5158,39 +5655,9 @@ extern "system" fn device_release(this: *mut c_void) -> u32 {
         // realize one of them again.
         device_inner.cursor_mut().destroy_handles();
 
-        // Release bound surfaces + buffers + textures (if any) before teardown,
-        // and the objects an open `BeginStateBlock` recording holds: a
-        // device-internal reference can be the last one on its object, whose
-        // finalization still reaches this device.
-        device_inner.recording_state_block = None;
-        // The plane retires through the same queue as the surfaces below,
-        // ahead of the flush that delivers them.
-        device_inner.release_depth_plane();
-        device_inner.release_temporal_resources();
-        device_inner.bound_rt_mut().teardown();
-        device_inner.bound_buffers_mut().teardown();
-        device_inner.stage_bindings_mut().teardown();
-        device_inner.teardown_vertex_textures();
-        device_inner.replace_vertex_decl(core::ptr::null_mut());
+        DeviceInner::release_bindings(device_ptr);
 
-        // Finalize the device-owned implicit RT + depth-stencil surfaces. They
-        // are never finalized by `surface_release` (they outlive the app's
-        // Release), so this is where their `SurfaceInner` drops — releasing any
-        // `SetPrivateData(D3DSPD_IUNKNOWN)` callback object exactly at device
-        // destroy (per the D3D9 device-destroy contract). Runs AFTER `bound_rt.teardown`
-        // (which only decrements the implicit RT's private refcount) and BEFORE
-        // `drop(device_inner)`. The implicit swapchain carries no private data,
-        // so its shell is left leaked like the device wrapper.
-        let implicit_back_buffers = core::mem::take(&mut device_inner.implicit_back_buffers);
-        let implicit_ds = device_inner.implicit_depth_stencil;
-        for implicit_rt in implicit_back_buffers {
-            // SAFETY: each is `0` or a live implicit-surface wrapper created by
-            // this device; finalized once here, the app having released its
-            // references.
-            unsafe { crate::surface::finalize_implicit_surface(implicit_rt) };
-        }
-        // SAFETY: as above.
-        unsafe { crate::surface::finalize_implicit_surface(implicit_ds) };
+        device_inner.finalize_unheld_implicit_surfaces();
 
         // Flush any ops queued on `current_frame` since the last Present —
         // most importantly the texture/VB destroy operations `texture_release`
@@ -5231,16 +5698,8 @@ extern "system" fn device_release(this: *mut c_void) -> u32 {
         // Targets released after the device failed never reached the encoder,
         // and the shutdown above has waited for every pass that named them.
         let retired_while_failed = core::mem::take(&mut device_inner.retired_while_failed);
+        destroy_textures(&retired_while_failed);
         if !retired_while_failed.is_empty() {
-            let mut destroy = mtld3d_shared::DestroyResourcesBulkParams {
-                kind: mtld3d_shared::mtl::DestroyKind::Texture,
-                pad0: 0,
-                handles_ptr: retired_while_failed.as_ptr() as u64,
-                count: u32::try_from(retired_while_failed.len())
-                    .expect("a device's released targets fit u32"),
-                pad1: 0,
-            };
-            unix_call(&mut destroy);
             info!(target: LOG_TARGET,
                 "device release: destroyed {} Metal textures of targets released after the \
                  device failed", retired_while_failed.len());
@@ -5251,19 +5710,88 @@ extern "system" fn device_release(this: *mut c_void) -> u32 {
         // Native observers may write the cursor state's boxed display sinks
         // until the destroy thunk unregisters the attachment under its lock.
         // Keep their backing alive until that thunk has returned.
-        drop(device_inner);
+        device_inner.end_for_followers();
+        // `obj.inner` names this allocation still, for the last follower.
+        let device_inner = Box::into_raw(device_inner);
+        let held = obj.followers.end();
+        if held == 0 {
+            // SAFETY: the allocation just given up above; no object follows
+            // the device, so this is its one owner.
+            drop(unsafe { Box::from_raw(device_inner) });
+        }
+        if held != 0 || held_textures != 0 {
+            info!(target: LOG_TARGET,
+                "device release: the application released the device to zero and still holds \
+                 {held} of its objects and {held_textures} of its textures");
+        }
 
         // Intentionally LEAK the small wrapper shell (vtbl ptr + refcount +
-        // inner ptr — ~24 bytes) instead of freeing it. The heavy state
+        // inner ptr and a few words) instead of freeing it. The heavy state
         // (`DeviceInner` + every Metal resource) is already torn down above and
         // its `Box` dropped; only this stub lingers. Leaking it keeps `refcount`
         // readable so a stray double-Release hits the zero-refcount guard at the
-        // top of `device_release` rather than a use-after-free. The leak is
-        // bounded by device-create count (one per device, ~24 bytes).
-        obj.refcount = 0;
+        // top of `release_reference` rather than a use-after-free. The leak is
+        // bounded by device-create count (one per device).
         release_parent(parent);
     }
     rc
+}
+
+/// Count one more object the application holds that reads the device's memory.
+///
+/// Every child that keeps a pointer to its device, from its creation or its
+/// 0→1 edge to its 1→0 edge, under the device's API lock. No-op for null.
+pub fn device_wrapper_follow(wrapper: *mut c_void) {
+    if wrapper.is_null() {
+        return;
+    }
+    // SAFETY: `wrapper` is a `Direct3DDevice9`, whose shell is never freed.
+    let device = unsafe { &*wrapper.cast::<Direct3DDevice9>() };
+    device.followers.follow();
+}
+
+/// The counterpart of [`device_wrapper_follow`]: the last one frees a device that has ended.
+pub fn device_wrapper_unfollow(wrapper: *mut c_void) {
+    if wrapper.is_null() {
+        return;
+    }
+    // SAFETY: `wrapper` is a `Direct3DDevice9`, whose shell is never freed.
+    let device = unsafe { &*wrapper.cast::<Direct3DDevice9>() };
+    let unfollowed = device.followers.unfollow();
+    debug_assert_ne!(
+        unfollowed,
+        Unfollowed::Unmatched,
+        "an object left a device it did not follow"
+    );
+    match unfollowed {
+        Unfollowed::Kept => {}
+        Unfollowed::Last => {
+            // SAFETY: the final `Release` left this allocation to its followers,
+            // and the last one is done with it, which is answered once.
+            unsafe { free_ended_device(device.inner) };
+        }
+        Unfollowed::Unmatched => {
+            mtld3d_shared::log_once_warn!(target: LOG_TARGET,
+                "an object left a device it did not follow; the device may be freed while \
+                 the application holds objects of it");
+        }
+    }
+}
+
+/// Free a device that ended before the last object the application held on it went.
+///
+/// A call through the released device can have made or bound objects since
+/// it ended, so they leave it the way they do at the end of a device.
+///
+/// # Safety
+/// `inner` is the `Box::into_raw` of a device that ended, which nothing the
+/// application holds reads any more; it is freed here.
+unsafe fn free_ended_device(inner: *mut DeviceInner) {
+    DeviceInner::from_ptr(inner as u64).detach_live_textures();
+    DeviceInner::release_bindings(inner);
+    DeviceInner::from_ptr(inner as u64).finalize_unheld_implicit_surfaces();
+    // SAFETY: the caller hands over the allocation.
+    drop(unsafe { Box::from_raw(inner) });
 }
 
 /// Give back the reference a device holds on the `IDirect3D9` that created it.
@@ -5304,16 +5832,16 @@ pub fn device_wrapper_from(inner: *mut DeviceInner) -> *mut c_void {
 /// the child's 0→1 transition. `GetDevice` takes one as well, on behalf of the
 /// application, which releases it. `wrapper` is the `Direct3DDevice9`* from
 /// [`DeviceInner::device_wrapper`]; a null wrapper (device not yet stamped) is
-/// a no-op.
-pub fn device_wrapper_add_ref(wrapper: *mut c_void) {
+/// a no-op. Returns the device's count with the reference, 0 when none was
+/// taken: for a null wrapper and for a device that has ended.
+pub fn device_wrapper_add_ref(wrapper: *mut c_void, holder: RefHolder) -> u32 {
     if wrapper.is_null() {
-        return;
+        return 0;
     }
     // SAFETY: `wrapper` is the live `Direct3DDevice9` that owns the forwarding
-    // child; access is exclusive (D3D9 objects are single-threaded, or
-    // serialised by the device `ApiLock` under `D3DCREATE_MULTITHREADED`), so
-    // the transient exclusive borrow to bump the refcount is sound.
-    unsafe { (*wrapper.cast::<Direct3DDevice9>()).add_ref_self() };
+    // child; the count is atomic, so a shared borrow suffices.
+    let device = unsafe { &*wrapper.cast::<Direct3DDevice9>() };
+    device.refs.take(holder)
 }
 
 /// Record that the app acquired (`true`) or dropped (`false`) its reference to a `Reset` blocker.
@@ -5342,14 +5870,65 @@ pub fn device_wrapper_note_reset_blocker(wrapper: *mut c_void, acquired: bool) {
 /// Forward an implicit child object's `Release` to its owning device wrapper.
 ///
 /// Fires on the child's 1→0 transition. Counterpart to
-/// [`device_wrapper_add_ref`]; routes through the full [`device_release`]
-/// thunk so the device tears down when its last reference — possibly this
-/// forwarded one — drops.
-pub fn device_wrapper_release(wrapper: *mut c_void) {
+/// [`device_wrapper_add_ref`]; routes through the full release so the device
+/// tears down when its last reference, possibly this forwarded one, drops.
+pub fn device_wrapper_release(wrapper: *mut c_void, holder: RefHolder) {
     if wrapper.is_null() {
         return;
     }
-    device_release(wrapper);
+    release_child_reference(wrapper, holder);
+}
+
+/// [`DeviceInner::give_back_left_reference`] for a texture that is not managed.
+fn release_left_device(wrapper: usize) {
+    release_child_reference(wrapper as *mut c_void, RefHolder::Other);
+}
+
+/// [`DeviceInner::give_back_left_reference`] for the last managed texture.
+fn release_left_device_managed(wrapper: usize) {
+    release_child_reference(wrapper as *mut c_void, RefHolder::ManagedTexture);
+}
+
+/// Give back a reference a child held on the device `wrapper`, or one that left it did.
+///
+/// A device of the D3D8 frontend does not end with the last of them: the
+/// frontend holds references of its own, and ends the device once those are
+/// all that is left. It is told here, whatever is left, and counts itself.
+///
+/// The caller holds no other device's lock: the frontend may end this device,
+/// which waits for nothing but this device's own.
+fn release_child_reference(wrapper: *mut c_void, holder: RefHolder) {
+    let _api = device_api_lock(wrapper);
+    if release_reference(wrapper, holder) == 0 {
+        return;
+    }
+    // SAFETY: `wrapper` is a `Direct3DDevice9`, whose shell is never freed.
+    let device = unsafe { &*wrapper.cast::<Direct3DDevice9>() };
+    if let Some(hold) = device.frontend.get() {
+        // SAFETY: the frontend gives its own references back under this lock
+        // alone and some reference was left, so its device, which `context`
+        // names, has not been torn down.
+        unsafe { (hold.child_released)(hold.context) };
+    }
+}
+
+/// Have the device `wrapper` drop the textures that left it, if only textures hold it.
+///
+/// Runs with no lock held, for a device that adopted some of them.
+fn drop_departed_textures(wrapper: usize) {
+    let wrapper = wrapper as *mut c_void;
+    let _api = device_api_lock(wrapper);
+    // SAFETY: `wrapper` is a `Direct3DDevice9`, whose shell is never freed.
+    let device = unsafe { &*wrapper.cast::<Direct3DDevice9>() };
+    // The counts are zero once the device is gone, and its inner with it.
+    if device
+        .refs
+        .counts()
+        .held_by_textures_only(device.hidden.load(Ordering::Acquire))
+        && device.inner().departed_textures.is_pending()
+    {
+        device.inner().send_texture_destroys();
+    }
 }
 
 /// Minimal `IUnknown` shape for calling Release on the parent `IDirect3D9`.
@@ -5828,7 +6407,26 @@ fn reset_was_blocked(this: *mut c_void) -> bool {
     let Some(obj) = (unsafe { InPtr::<Direct3DDevice9>::opt(this) }) else {
         return false;
     };
-    obj.refcount != 0 && obj.inner().flags.contains(DeviceFlags::RESET_BLOCKED)
+    !obj.is_released() && obj.inner().flags.contains(DeviceFlags::RESET_BLOCKED)
+}
+
+/// The D3D8 frontend gave back a reference and says what it holds of those left.
+///
+/// [`release_reference`] cannot tell those from an application's, so the
+/// frontend names them once its own release is through. No-op for a null
+/// device and for one already torn down.
+fn frontend_released(this: *mut c_void, hold: FrontendHold) {
+    let _api = device_api_lock(this);
+    // SAFETY: `this` is null or the *mut Direct3DDevice9 whose private
+    // interface the D3D8 frontend called.
+    let Some(obj) = (unsafe { InPtr::<Direct3DDevice9>::opt(this) }) else {
+        return;
+    };
+    if !obj.is_released() {
+        obj.hidden.store(hold.hidden, Ordering::Release);
+        obj.frontend.set(Some(hold));
+        obj.note_release(hold.hidden);
+    }
 }
 
 /// The code the device behind `this` reports for a call that produced `hr`.
@@ -6312,8 +6910,8 @@ fn reset_impl(this: *mut c_void, present_params: *mut c_void, call: ResetCall) -
     //    queues nothing: the layer would be written the value it holds, and
     //    the write costs a thunk, a store on the attachment record and a
     //    main-thread walk.
-    if !retargeted && !dev.layer_handle.is_null() {
-        dev.queue_pacing_change(resolve_layer_pacing(&pp, &dev.config));
+    if !retargeted {
+        dev.pace_with(dev.max_fps());
     }
 
     // Info only for a Reset that changed what the device presents with, that
@@ -6567,6 +7165,7 @@ fn retarget_device_window(
         hwnd as u64,
         dev.device_handle,
         pp,
+        dev.max_fps,
         &config,
         dev.cursor.sinks(),
     );
@@ -8599,6 +9198,7 @@ extern "system" fn device_create_vertex_buffer(
         "CreateVertexBuffer(len={length}, usage={usage:#x}, fvf={fvf:#x}, pool={pool})"
     );
     warn_unused_usage_and_pool_once("VertexBuffer", usage, pool);
+    dev.make_room_for_new_buffer();
     let Some(buffer) = Direct3DVertexBuffer9::new(&VertexBufferCreateInfo {
         device_inner: std::ptr::from_mut::<DeviceInner>(dev),
         length,
@@ -8706,25 +9306,33 @@ extern "system" fn device_create_index_buffer(
         "CreateIndexBuffer(len={length}, usage={usage:#x}, format={format}, pool={pool})"
     );
     warn_unused_usage_and_pool_once("IndexBuffer", usage, pool);
-    let Some(buffer) = Direct3DIndexBuffer9::new(&IndexBufferCreateInfo {
+    dev.make_room_for_new_buffer();
+    let map_mode = classify_map_mode(usage, pool);
+    let Some(backing) = dev.new_index_backing(map_mode, length as usize) else {
+        return refuse_unallocatable_staging("CreateIndexBuffer", ib);
+    };
+    let buffer = Direct3DIndexBuffer9::new(IndexBufferCreateInfo {
         device_inner: std::ptr::from_mut::<DeviceInner>(dev),
         length,
         usage,
         format,
         pool,
+        map_mode,
+        backing,
         draw_time_upload: dev.config().buffer_draw_time_upload,
-    }) else {
-        return refuse_unallocatable_staging("CreateIndexBuffer", ib);
-    };
-    // Queue the eager `MTLBuffer` wrap; same drain semantics as VB.
-    let inner = buffer.inner();
-    dev.push_buffer_warmup(VbibWarmupEntry {
-        buffer_id: inner.buffer_id(),
-        backing_ptr: inner.current_backing_ptr() as u64,
-        backing_len: inner.current_backing_len() as u64,
-        backing_generation: inner.current_backing_generation(),
-        map_mode: inner.map_mode(),
     });
+    // Queue the eager `MTLBuffer` wrap; same drain semantics as VB. A shared
+    // page's went out with the page.
+    let binding = buffer.inner().binding();
+    if binding.buffer == buffer.inner().buffer_id() {
+        dev.push_buffer_warmup(VbibWarmupEntry {
+            buffer_id: binding.buffer,
+            backing_ptr: binding.address as u64,
+            backing_len: binding.length as u64,
+            backing_generation: binding.generation,
+            map_mode,
+        });
+    }
     // SAFETY: vtable out-param; `ib` is *mut *mut c_void per IDirect3DDevice9 ABI.
     let buffer_ptr = Box::into_raw(Box::new(buffer));
     // SAFETY: `buffer_ptr` is a freshly created, live index buffer at refcount 1.
@@ -11704,10 +12312,13 @@ fn create_offscreen_plain(args: &OffscreenPlainArgs) -> i32 {
         }
         let tex_ptr = tex_out.cast::<crate::texture::Direct3DTexture9>();
         let surf = Direct3DSurface9::new_owned_texture_backed(device_inner, tex_ptr);
+        let surf_ptr = Box::into_raw(Box::new(surf));
         // The internal texture (created just above) forwards the device
-        // reference, so this owned surface is NOT registered (no double-count).
+        // reference, so this only has the surface follow the device.
+        // SAFETY: `surf_ptr` is a freshly created, live surface at refcount 1.
+        unsafe { crate::com_ref::com_register_child(surf_ptr) };
         // SAFETY: vtable out-param; `surface` is *mut *mut c_void per IDirect3DDevice9 ABI.
-        unsafe { OutPtr::write_opt(surface, Box::into_raw(Box::new(surf)).cast::<c_void>()) };
+        unsafe { OutPtr::write_opt(surface, surf_ptr.cast::<c_void>()) };
         return D3D_OK;
     }
     // A planar YUV surface holds its chroma planes after its luma rows, so it
@@ -14113,22 +14724,17 @@ fn bound_index_fan(
     // SAFETY: `ptr` is non-null (checked above) and points to a live
     // `Direct3DIndexBuffer9` whose refcount keeps it alive while bound.
     let inner = unsafe { &*ptr }.inner();
-    let first = u64::from(start_index) * index_size;
-    let len = (u64::from(primitive_count) + 2) * index_size;
-    if first + len > inner.current_backing_len() as u64 {
+    let first = usize::try_from(u64::from(start_index) * index_size).ok()?;
+    let len = usize::try_from((u64::from(primitive_count) + 2) * index_size).ok()?;
+    let Some(src) = inner.index_bytes(first, len) else {
         mtld3d_shared::log_once_warn!(
             target: LOG_TARGET,
             "DrawIndexedPrimitive: triangle fan reads past the index buffer (start {start_index}, {primitive_count} primitives)"
         );
         return None;
-    }
-    let base = usize::try_from(inner.current_backing_ptr() as u64 + first).ok()?;
-    let len = usize::try_from(len).ok()?;
-    // SAFETY: `[first, first + len)` lies inside the live backing box (checked
-    // above); the API thread owns CPU access to it while the buffer is bound.
-    let src = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
+    };
     let fan = convert::FanRewrite::indexed(
-        src,
+        &src,
         usize::try_from(index_size).ok()?,
         base_vertex,
         primitive_count,
@@ -14203,7 +14809,8 @@ extern "system" fn device_draw_indexed_primitive(
             .recording_status()
             .map_or_else(|hr| hr, |()| D3D_OK);
     };
-    let Some(index_source) = snapshot_bound_index_source(dev, start_index, index_count) else {
+    let Some(index_source) = snapshot_bound_index_source(obj.inner(), start_index, index_count)
+    else {
         std::hint::cold_path();
         if let Err(hr) = obj.inner().recording_status() {
             return hr;
@@ -14277,6 +14884,24 @@ fn snapshot_bound_vertex_source(dev: &DeviceInner) -> Option<BoundVertices> {
         extra,
         stream0_freq: dev.bound_buffers().stream_freq(0),
     })
+}
+
+/// Send a shared page without a buffer in it to the encoder, which destroys its `MTLBuffer` first.
+///
+/// Counts it like [`DeviceInner::queue_vbib_retention`], whose fields it takes one by one because
+/// the shared pages are borrowed while they hand it out.
+fn retain_shared_page(
+    pending_bytes: &mut u64,
+    frame: &mut FrameData,
+    buffer_id: BufferId,
+    page_box: PageBox,
+) {
+    *pending_bytes += page_box.len() as u64;
+    frame.push_vbib_retention(PendingVbibRetention {
+        buffer_id,
+        page_box,
+        last_submit_seq: 0,
+    });
 }
 
 /// The vertex streams a draw reads: the bound declaration's, or stream 0 alone with none bound.
@@ -14354,7 +14979,7 @@ fn snapshot_stream_binding(bound: &BoundBuffers, stream: u32, seq: u64) -> Optio
 /// records the index bytes the draw reads, and collapses the draw's
 /// `start_index` into a byte offset.
 fn snapshot_bound_index_source(
-    dev: &DeviceInner,
+    dev: &mut DeviceInner,
     start_index: u32,
     index_count: u32,
 ) -> Option<IndexBuffer> {
@@ -14380,16 +15005,51 @@ fn snapshot_bound_index_source(
         }
     };
     let offset = start_index * index_stride;
-    inner.note_draw(dev, offset, index_count.saturating_mul(index_stride));
-    Some(IndexBuffer {
-        buffer: inner.buffer_id().raw(),
-        address: inner.current_backing_ptr() as u64,
-        length: inner.current_backing_len() as u64,
-        generation: inner.current_backing_generation(),
-        offset,
+    let size = index_count.saturating_mul(index_stride);
+    if inner.is_direct() {
+        let end = u64::from(start_index) + u64::from(index_count);
+        return Some(direct_index_source(
+            dev, inner, end, offset, size, index_type,
+        ));
+    }
+    inner.note_draw(dev, offset, size);
+    Some(index_record(&inner.own_binding(), offset, index_type))
+}
+
+/// The record of a draw that reads the indices before `end` from a `Direct` buffer.
+///
+/// A buffer in a shared page is read at its place there (`IndexBufferInner::draw_binding`). Out of
+/// line, so that the draws from all other buffers carry nothing of it.
+#[inline(never)]
+fn direct_index_source(
+    dev: &mut DeviceInner,
+    buffer: &mut IndexBufferInner,
+    end: u64,
+    offset: u32,
+    size: u32,
+    index_type: mtld3d_shared::mtl::IndexType,
+) -> IndexBuffer {
+    let binding = buffer.draw_binding(dev, end);
+    buffer.note_draw(dev, offset, size);
+    index_record(&binding, offset, index_type)
+}
+
+/// The record that reads indices at `offset` of the buffer behind `binding`.
+#[inline]
+const fn index_record(
+    binding: &BackingBinding,
+    offset: u32,
+    index_type: mtld3d_shared::mtl::IndexType,
+) -> IndexBuffer {
+    IndexBuffer {
+        buffer: binding.buffer.raw(),
+        address: binding.address as u64,
+        length: binding.length as u64,
+        generation: binding.generation,
+        offset: binding.offset + offset,
         kind: index_type as u8,
         reserved: [0; 3],
-    })
+    }
 }
 
 /// Copy `len` bytes of a `Draw*PrimitiveUP` vertex stream out of the user pointer.
@@ -15785,11 +16445,11 @@ extern "system" fn device_process_vertices(
         );
         return D3DERR_INVALIDCALL;
     }
-    let src_bytes = src_inner.backing();
     let first = (src_stream_offset + src_start.saturating_mul(src_stride)) as usize;
-    if first > src_bytes.len() {
+    let src_len = mtld3d_core::process_vertices::source_len(src_stride, src_fvf, count);
+    let Some(src) = src_inner.vertex_bytes(first, src_len) else {
         return D3DERR_INVALIDCALL;
-    }
+    };
 
     // SAFETY: `dst_buffer` is a live `Direct3DVertexBuffer9*` per the D3D9 ABI;
     // it is distinct from `src_vb` (the source is a bound stream, the
@@ -15799,7 +16459,7 @@ extern "system" fn device_process_vertices(
 
     let processed = mtld3d_core::process_vertices::process_vertices(
         &mtld3d_core::process_vertices::ProcessVerticesRequest {
-            src: &src_bytes[first..],
+            src: &src,
             src_stride,
             src_fvf,
             dst_fvf,
@@ -16206,6 +16866,10 @@ fn maybe_dump_bytecode(
     }
 }
 
+/// `CreateVertexShader`: a failed call leaves `*shader` as the caller had it.
+///
+/// `CreatePixelShader` clears its slot instead. An app that passes its pixel
+/// shader's bytecode and slot here goes on to bind the pixel shader.
 extern "system" fn device_create_vertex_shader(
     this: *mut c_void,
     function: *const u32,
@@ -16213,7 +16877,6 @@ extern "system" fn device_create_vertex_shader(
 ) -> i32 {
     let _api = device_api_lock(this);
     let _timer = device_timer(this, DeviceSubCategory::Misc);
-    null_out(shader);
     if function.is_null() || shader.is_null() {
         return D3DERR_INVALIDCALL;
     }
@@ -17608,7 +18271,8 @@ pub fn warn_present_params_fields_once(pp: &mtld3d_types::D3DPRESENT_PARAMETERS)
 ///
 /// `ONE` and `DEFAULT` ask for display-rate vsync and `IMMEDIATE` for none.
 /// `TWO`, `THREE` and `FOUR` ask for vsync under a ceiling of the refresh
-/// rate over two, three and four, folded with `present.maxFps` into the one
+/// rate over two, three and four, folded with the frame limit `max_fps`
+/// ([`DeviceInner::max_fps`], `present.maxFps` at creation) into the one
 /// ceiling that crosses the PE/Unix boundary. The rate divided is the one
 /// `GetDisplayMode` reports for `pp`, which is the one the application saw.
 /// A fullscreen vsync device also hands on the refresh rate its request
@@ -17622,6 +18286,7 @@ pub fn warn_present_params_fields_once(pp: &mtld3d_types::D3DPRESENT_PARAMETERS)
 /// helper itself stays host-testable without pulling in `log` plumbing.
 pub fn resolve_layer_pacing(
     pp: &mtld3d_types::D3DPRESENT_PARAMETERS,
+    max_fps: u32,
     cfg: &Mtld3dConfig,
 ) -> LayerPacing {
     use mtld3d_core::present::{
@@ -17653,7 +18318,7 @@ pub fn resolve_layer_pacing(
     layer_pacing_for(
         interval,
         refresh_hz,
-        cfg.present_max_fps,
+        max_fps,
         requested_mode_rate(pp),
         cfg.present_clock_micro_hz,
     )

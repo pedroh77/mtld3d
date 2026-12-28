@@ -2915,11 +2915,13 @@ NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # The symbols `libd3d9.dylib` exports, and the only ones it may: the link
 # exports these and NATIVE_EXPORT_GATE fails a dylib that exports another.
 #
-# The four upstream entry points — the two `Direct3DCreate9` factories, the
-# `Direct3DCreate8` frontend and the Lock memory source — plus the ones the
-# MacBeth host calls into: the present, scene and capture hooks, the temporal
-# config and camera provider, and the getters a hook reads its frame through.
+# The five upstream entry points — the two `Direct3DCreate9` factories, the
+# `Direct3DCreate8` frontend, the Lock memory source and the runtime FPS API —
+# plus the ones the MacBeth host calls into: the present, scene and capture
+# hooks, the temporal config and camera provider, and the getters a hook reads
+# its frame through.
 NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source \
+	_mtld3d_set_max_fps \
 	_mtld3d_set_present_wait_hook _mtld3d_set_scene_color_requirements \
 	_mtld3d_set_present_hook _mtld3d_set_scene_hook _mtld3d_set_depth_capture_enabled \
 	_mtld3d_set_scene_color_capture_enabled _mtld3d_set_temporal_config \

@@ -3,14 +3,14 @@
 //! The tests run with the shader cache off, so each draw's libraries and
 //! pipeline are new to the device and build on a worker. Under
 //! `shader.asyncCompile = true` a draw whose build is still in flight is
-//! left out of the frame only when its target is rebuilt every frame (the
-//! back buffer under the discard swap effect, or a target cleared in this
-//! frame and the one before, and read by nothing kept) and no occlusion
-//! query is counting. Any other such draw is kept: it is encoded with a
-//! placeholder pipeline, and the frame's submission waits for its builds
-//! and binds the real one, so it is built before its frame is submitted.
-//! With the option off, as in the rest of the suite, every such draw is
-//! kept that way.
+//! left out of the frame only when its target is rebuilt every frame
+//! (cleared in this frame and the one before, and read by nothing kept; the
+//! back buffer is judged the same way under every swap effect) and no
+//! occlusion query is counting. Any other such draw is kept: it is encoded
+//! with a placeholder pipeline, and the frame's submission waits for its
+//! builds and binds the real one, so it is built before its frame is
+//! submitted. With the option off, as in the rest of the suite, every such
+//! draw is kept that way.
 
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,14 @@ use mtld3d_tests::{Harness, Surface, TexturedVertex, Vertex, assert_pixel_eq};
 use mtld3d_types::{
     D3D_OK, D3DBLEND_INVSRCALPHA, D3DBLEND_ONE, D3DBLEND_SRCALPHA, D3DBLEND_ZERO, D3DFMT_A8R8G8B8,
     D3DFVF_DIFFUSE, D3DFVF_TEX1, D3DFVF_XYZ, D3DGETDATA_FLUSH, D3DISSUE_BEGIN, D3DISSUE_END,
-    D3DLOCK_READONLY, D3DPOOL_DEFAULT, D3DPOOL_SYSTEMMEM, D3DPT_TRIANGLELIST,
+    D3DLOCK_READONLY, D3DPOOL_DEFAULT, D3DPOOL_MANAGED, D3DPOOL_SYSTEMMEM, D3DPT_TRIANGLELIST,
     D3DQUERYTYPE_OCCLUSION, D3DRS_ALPHABLENDENABLE, D3DRS_COLORWRITEENABLE, D3DRS_DESTBLEND,
-    D3DRS_LIGHTING, D3DRS_SRCBLEND, D3DTEXF_NONE, D3DUSAGE_RENDERTARGET,
+    D3DRS_LIGHTING, D3DRS_SRCBLEND, D3DTEXF_NONE, D3DUSAGE_RENDERTARGET, D3DUSAGE_WRITEONLY,
+};
+
+use super::{
+    buffers::{BUFFER_RELEASE_LOG_FILTER, await_released_buffers},
+    device::{run_in_private_log_child, running_as},
 };
 
 const ASYNC: &str = "shader.asyncCompile=true;shaderCache.enable=false";
@@ -125,7 +130,7 @@ fn frame_into_target(h: &Harness, rt: &Surface<'_>, clear: Option<u32>, tri: Opt
     assert_eq!(h.present(), D3D_OK, "Present");
 }
 
-/// A first-seen shader drawn to the back buffer is left out until its build lands, then drawn.
+/// A first-seen shader drawn to a back buffer cleared every frame is left out until it builds.
 #[test]
 fn a_back_buffer_draw_is_left_out_until_its_build_lands() {
     let h = async_device();
@@ -137,14 +142,15 @@ fn a_back_buffer_draw_is_left_out_until_its_build_lands() {
             "DrawPrimitiveUP"
         );
     };
+    h.render_once(BLUE, |_| {});
     h.render_once(BLUE, draw);
     assert_pixel_eq(
         h.read_pixel(320, 240),
         BLUE,
-        "the first frame leaves the draw out: its libraries were only just queued",
+        "the second cleared frame leaves the draw out: its libraries were only just queued",
     );
     let deadline = Instant::now() + BUILD_DEADLINE;
-    let mut frames = 1u32;
+    let mut frames = 2u32;
     loop {
         h.render_once(BLUE, draw);
         frames += 1;
@@ -164,6 +170,36 @@ fn a_back_buffer_draw_is_left_out_until_its_build_lands() {
     }
 }
 
+/// A picture drawn once into a back buffer that is never cleared shows in the frames after it.
+///
+/// The swap effect is `D3DSWAPEFFECT_DISCARD`. The picture's shader is new in
+/// the one frame that draws it, and every later frame draws a band over a
+/// part of it, so a picture left out of its frame would never appear.
+#[test]
+fn a_picture_drawn_once_into_an_uncleared_back_buffer_stays_under_partial_frames() {
+    let h = async_device();
+    let picture = h.create_pixel_shader(&solid_ps(RED));
+    let bar = h.create_pixel_shader(&solid_ps(GREEN));
+    let frame = |bands: &[(usize, &mtld3d_tests::PixelShader<'_>)]| {
+        assert!(h.pump(), "WM_QUIT before render");
+        assert_eq!(h.begin_scene(), D3D_OK, "BeginScene");
+        draw_bands(&h, bands);
+        assert_eq!(h.end_scene(), D3D_OK, "EndScene");
+        assert_eq!(h.present(), D3D_OK, "Present");
+    };
+    frame(&[(0, &picture), (1, &picture), (2, &picture)]);
+    for _ in 0..3 {
+        frame(&[(0, &bar)]);
+    }
+    for (x, color, what) in [
+        (106, GREEN, "the bar"),
+        (320, RED, "the picture beside the bar"),
+        (533, RED, "the picture away from the bar"),
+    ] {
+        assert_pixel_eq(h.read_pixel(x, 240), color, what);
+    }
+}
+
 /// A draw into an offscreen target no clear reached this frame is built before its submission.
 #[test]
 fn a_draw_into_an_uncleared_target_is_built_before_its_frame_is_submitted() {
@@ -175,6 +211,69 @@ fn a_draw_into_an_uncleared_target_is_built_before_its_frame_is_submitted() {
         RED,
         "a target the frame did not clear may be read for the rest of its life, \
          so its first draw is never left out",
+    );
+}
+
+/// The executable name the test of a release under a kept draw runs its workload under.
+const KEPT_DRAW_CHILD_NAME: &str = "buffer-release-under-kept-draw.exe";
+
+/// A buffer released while a draw of it still waits for its pipeline lives until that draw retires.
+///
+/// The buffer is filled in one frame. The next one draws it into a target
+/// whose draws are never left out, with a shader the device has not seen, and
+/// releases it at once. A write-only default buffer released with it waits
+/// for the frame of its release and so names that frame's submission, which
+/// the drawn buffer has to wait for too.
+#[test]
+fn a_buffer_released_under_a_kept_draw_waits_for_the_draw() {
+    if running_as(KEPT_DRAW_CHILD_NAME) {
+        release_under_kept_draw_workload();
+        return;
+    }
+    run_in_private_log_child(KEPT_DRAW_CHILD_NAME, BUFFER_RELEASE_LOG_FILTER);
+}
+
+/// Draw a managed buffer with a first-seen shader and release it in the same frame.
+fn release_under_kept_draw_workload() {
+    let h = async_device();
+    let rt = h.create_render_target(64, 64, D3DFMT_A8R8G8B8);
+    let stride = u32::try_from(size_of::<Vertex>()).expect("vertex stride fits u32");
+    let filled = |usage, pool| {
+        let vb = h.create_vertex_buffer(stride * 3, usage, D3DFVF_XYZ | D3DFVF_DIFFUSE, pool);
+        vb.lock(0, 0, 0).write(&covering_triangle(RED));
+        vb
+    };
+    let bound_last = filled(0, D3DPOOL_MANAGED);
+    let drawn = filled(0, D3DPOOL_MANAGED);
+    let write_only = filled(D3DUSAGE_WRITEONLY, D3DPOOL_DEFAULT);
+    h.render_once(BLUE, |_| {});
+    let backbuffer = h.render_target(0);
+    h.render_once(BLUE, |d| {
+        assert_eq!(d.set_render_target(0, &rt), D3D_OK, "bind the target");
+        assert_eq!(d.set_stream_source(0, &drawn, 0, stride), D3D_OK);
+        assert_eq!(
+            d.draw_primitive(D3DPT_TRIANGLELIST, 0, 1),
+            D3D_OK,
+            "DrawPrimitive"
+        );
+        assert_eq!(d.set_stream_source(0, &bound_last, 0, stride), D3D_OK);
+        assert_eq!(
+            d.set_render_target(0, &backbuffer),
+            D3D_OK,
+            "restore the back buffer"
+        );
+        drop(drawn);
+        drop(write_only);
+    });
+    assert_pixel_eq(
+        read_rt_pixel(&h, &rt, 32, 32),
+        RED,
+        "the kept draw reads the buffer released after it",
+    );
+    let submissions = await_released_buffers(2);
+    assert_eq!(
+        submissions[0], submissions[1],
+        "submission the drawn buffer waits for, and the one that carries the draw"
     );
 }
 

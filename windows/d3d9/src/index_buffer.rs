@@ -9,14 +9,17 @@
 //! not cover (`settle_index_lock`).
 
 use core::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::{borrow::Cow, sync::atomic::Ordering};
 
 use mtld3d_core::{
-    buffer_backing::{BackingState, BufferBacking, classify_backing, may_release_backing},
+    buffer_backing::{
+        BackingBinding, BackingState, BufferBacking, classify_backing, frees_backing_at_release,
+        may_release_backing, new_backing,
+    },
     buffer_rename::{
-        BufferMapMode, IndexLockParams, IndexLockPlan, PreserveKind, classify_map_mode,
-        index_lock_skips_reads, may_trust_lock_bounds, record_lock_boundary, records_dirty_range,
-        retire_awaited_reads, settle_index_lock,
+        BufferMapMode, IndexLockParams, IndexLockPlan, PreserveKind, index_lock_skips_reads,
+        may_trust_lock_bounds, record_lock_boundary, records_dirty_range, retire_awaited_reads,
+        settle_index_lock,
     },
     dirty_range::DirtyRange,
     ids::BufferId,
@@ -26,7 +29,7 @@ use mtld3d_core::{
 };
 use mtld3d_shared::{InPtr, InPtrMut, OutPtr, ValueIn};
 use mtld3d_types::{
-    D3DINDEXBUFFER_DESC, D3DLOCK_DISCARD, D3DLOCK_KNOWN_BITS, D3DLOCK_READONLY,
+    D3DFMT_INDEX32, D3DINDEXBUFFER_DESC, D3DLOCK_DISCARD, D3DLOCK_KNOWN_BITS, D3DLOCK_READONLY,
     D3DRTYPE_INDEXBUFFER, Guid, IDirect3DIndexBuffer9Vtbl,
 };
 
@@ -120,6 +123,11 @@ pub struct IndexBufferInner {
     /// open is kept here until then. An `Unlock` with no lock out is logged
     /// once.
     locks: OpenLocks,
+    /// Whether the buffer never takes a slot of a shared page again.
+    ///
+    /// Set once a draw read past its end, where a slot has another buffer behind a few bytes of
+    /// slack and whole pages have nothing.
+    own_pages: bool,
     /// References state blocks hold on this index buffer.
     ///
     /// A `D3DPOOL_DEFAULT` index buffer a state block keeps alive is a `Reset`
@@ -174,10 +182,15 @@ impl IndexBufferInner {
         if !self.backing.is_released() {
             return;
         }
-        self.backing.restore(PageBox::new_zeroed_in(
-            crate::platform::lock_pages(),
-            self.length as usize,
-        ));
+        self.backing.restore(
+            new_backing(
+                crate::platform::lock_pages(),
+                crate::platform::packed_heap(),
+                self.map_mode,
+                self.length as usize,
+            )
+            .expect("PageBox alloc failed"),
+        );
         mtld3d_shared::log_once_trace_by!(
             target: crate::LOG_TARGET,
             key: self.buffer_id.raw(),
@@ -221,7 +234,7 @@ impl IndexBufferInner {
             return;
         };
         let size = (max - min) as usize;
-        let mut transient = match dev.alloc_pagebox_capped(size) {
+        let mut transient = match dev.alloc_upload_copy_capped(size) {
             Ok(value) => value,
             Err(_hr) => return,
         };
@@ -239,25 +252,99 @@ impl IndexBufferInner {
         }
     }
 
-    pub const fn map_mode(&self) -> BufferMapMode {
-        self.map_mode
-    }
-
     pub const fn format(&self) -> u32 {
         self.format
     }
 
-    pub fn current_backing_ptr(&self) -> usize {
-        self.backing.ptr()
+    /// `len` index bytes from `offset` on (see `BufferBacking::padded_bytes`).
+    pub fn index_bytes(&self, offset: usize, len: usize) -> Option<Cow<'_, [u8]>> {
+        self.backing.padded_bytes(offset, len)
     }
 
-    /// The current backing allocation's identity (see `BufferBacking::generation`).
-    pub fn current_backing_generation(&self) -> u64 {
-        self.backing.generation()
+    /// The `MTLBuffer` a draw reads this buffer through (see `BufferBacking::binding`).
+    pub fn binding(&self) -> BackingBinding {
+        self.backing.binding(self.buffer_id)
     }
 
-    pub const fn current_backing_len(&self) -> usize {
-        self.backing.padded_len()
+    /// Whether the GPU reads the CPU backing in place. Only such a backing can be a slot.
+    #[inline]
+    pub const fn is_direct(&self) -> bool {
+        matches!(self.map_mode, BufferMapMode::Direct)
+    }
+
+    /// [`Self::binding`] of a buffer that is not `Direct`.
+    #[inline]
+    pub fn own_binding(&self) -> BackingBinding {
+        self.backing.own_binding(self.buffer_id)
+    }
+
+    /// What a draw binds that reads the indices before `end`.
+    pub fn draw_binding(&mut self, dev: &mut DeviceInner, end: u64) -> BackingBinding {
+        if self.backing.shares_page() && self.index_bytes_before(end) > u64::from(self.length) {
+            self.binding_past_end(dev)
+        } else {
+            self.binding()
+        }
+    }
+
+    /// The bytes in front of index `end`.
+    const fn index_bytes_before(&self, end: u64) -> u64 {
+        end * if self.format == D3DFMT_INDEX32 { 4 } else { 2 }
+    }
+
+    /// What a draw binds that reads past the end of this buffer in a shared page.
+    ///
+    /// Whole pages with the buffer's bytes, what the program wrote into the slack and zeros behind
+    /// it, as any buffer with pages of its own has them. The buffer moves there for good, and its
+    /// slot goes back once the draws recorded from it are done.
+    ///
+    /// While a `Lock` is open the buffer stays where the program's pointers address it, so what is
+    /// written through any of them is in the buffer at once. This draw alone then reads the pages,
+    /// which go once it is done.
+    ///
+    /// Not under the retention cap: a submission here would end the frame between a draw's checks
+    /// and its capture.
+    #[cold]
+    #[inline(never)]
+    fn binding_past_end(&mut self, dev: &mut DeviceInner) -> BackingBinding {
+        self.own_pages = true;
+        let mut pages = PageBox::new_zeroed_in(crate::platform::lock_pages(), self.length as usize);
+        let written = self.backing.as_slice();
+        pages.as_mut_slice()[..written.len()].copy_from_slice(written);
+        if self.locks.is_open() {
+            let copy = BackingBinding {
+                buffer: BufferId::new_unique(),
+                address: pages.as_ptr() as usize,
+                length: pages.len(),
+                generation: pages.generation(),
+                offset: 0,
+            };
+            dev.queue_vbib_retention(copy.buffer, pages, dev.current_seq());
+            return copy;
+        }
+        if let Some(slot) = self.backing.replace(pages) {
+            dev.queue_vbib_retention(self.buffer_id, slot, self.last_submit_seq);
+        }
+        self.last_submit_seq = 0;
+        self.pending_reads.clear();
+        self.reads_before_lock.clear();
+        self.binding()
+    }
+
+    /// Report a write past the end of a buffer in a shared page, once per device.
+    ///
+    /// The device then hands out no more slots, so this buffer and the others that share get pages
+    /// of their own at their next rename.
+    #[cold]
+    #[inline(never)]
+    fn note_overrun(&self, dev: Option<&mut DeviceInner>) {
+        if dev.is_some_and(DeviceInner::note_index_overrun) {
+            log::warn!(target: crate::LOG_TARGET,
+                "the program wrote past the end of a dynamic index buffer of {} bytes, which can \
+                 damage another one behind it; small index buffers created or renamed from here on \
+                 get pages of their own",
+                self.length);
+        }
     }
 
     /// Stamp a draw's submit seq and, on a `Direct` backing, the index bytes it reads.
@@ -268,7 +355,7 @@ impl IndexBufferInner {
     /// reads the GPU's progress.
     pub fn note_draw(&mut self, dev: &DeviceInner, offset: u32, size: u32) {
         let seq = dev.current_seq();
-        if matches!(self.map_mode, BufferMapMode::Direct) {
+        if self.is_direct() {
             self.pending_reads.note(seq, offset, size, self.length);
         }
         if seq > self.last_submit_seq {
@@ -283,16 +370,16 @@ pub struct IndexBufferCreateInfo {
     pub usage: u32,
     pub format: u32,
     pub pool: u32,
+    pub map_mode: BufferMapMode,
+    /// The buffer's CPU copy, zeroed (`DeviceInner::new_index_backing`).
+    pub backing: PageBox,
     /// The device's `buffer.drawTimeUpload`.
     pub draw_time_upload: bool,
 }
 
 impl Direct3DIndexBuffer9 {
-    /// A buffer of `info.length` zeroed bytes, `None` when the process cannot allocate them.
-    ///
-    /// The CPU backing is the one allocation of a buffer create that may
-    /// fail, which the create answers with `E_OUTOFMEMORY`.
-    pub fn new(info: &IndexBufferCreateInfo) -> Option<Self> {
+    /// A buffer of `info.length` zeroed bytes in `info.backing`.
+    pub fn new(info: IndexBufferCreateInfo) -> Self {
         // Zeroed and full-dirty for the same reasons as
         // `Direct3DVertexBuffer9::new`: a `Staged` buffer's opening upload
         // carries every byte, so untouched bytes must be defined, and that
@@ -300,12 +387,11 @@ impl Direct3DIndexBuffer9 {
         // undefined, no blit command can fill it, and a fill made only
         // through locks `records_dirty_range` rejects announces nothing.
         let backing = BufferBacking::new(
-            PageBox::try_new_zeroed_in(crate::platform::lock_pages(), info.length as usize)?,
+            info.backing,
             info.length,
             classify_backing(info.usage, info.pool),
         );
-        let map_mode = classify_map_mode(info.usage, info.pool);
-        let staged = matches!(map_mode, BufferMapMode::Staged);
+        let staged = matches!(info.map_mode, BufferMapMode::Staged);
         let dirty = if staged {
             DirtyRange::full(info.length)
         } else {
@@ -319,7 +405,7 @@ impl Direct3DIndexBuffer9 {
             format: info.format,
             pool: info.pool,
             private_data: PrivateDataStore::default(),
-            map_mode,
+            map_mode: info.map_mode,
             dirty,
             draw_time_upload: staged && info.draw_time_upload,
             backing,
@@ -327,15 +413,16 @@ impl Direct3DIndexBuffer9 {
             pending_reads: PendingReads::empty(),
             reads_before_lock: PendingReads::empty(),
             locks: OpenLocks::default(),
+            own_pages: false,
             state_block_refs: 0,
             priority: 0,
         }));
-        Some(Self {
+        Self {
             vtbl: &raw const DIRECT3D_INDEX_BUFFER9_VTBL,
             refcount: 1,
             private_refcount: 0,
             inner,
-        })
+        }
     }
 
     pub const fn vtbl(&self) -> &IDirect3DIndexBuffer9Vtbl {
@@ -417,9 +504,9 @@ extern "system" fn ib_release(this: *mut c_void) -> u32 {
 
 /// Destroy a `Direct3DIndexBuffer9` wrapper once `refcount` and `private_refcount` reach zero.
 ///
-/// Hands the current backing `PageBox` off to the device's retention
-/// pipeline so any in-flight GPU reads see live memory until the matching
-/// submit retires.
+/// Hands a backing the GPU or an open `Lock` may still use to the device's
+/// retention pipeline, which keeps it until the matching submit retires,
+/// and frees any other at once (`frees_backing_at_release`).
 ///
 /// # Safety
 /// `this` must point to a live `Direct3DIndexBuffer9` wrapper with both
@@ -433,10 +520,16 @@ unsafe fn finalize_index_buffer(this: *mut Direct3DIndexBuffer9) {
     // `Box::into_raw(IndexBufferInner)` from `Self::new` and no
     // other reference can survive.
     let mut inner_box = unsafe { Box::from_raw(inner_ptr) };
+    let retained = !frees_backing_at_release(inner_box.map_mode, inner_box.locks.is_open());
     let current_box = inner_box.backing.release();
+    let backed_len = current_box
+        .is_some()
+        .then(|| inner_box.backing.padded_len());
+    let current_box = current_box.filter(|_| retained);
     let IndexBufferInner {
         device_inner,
         buffer_id,
+        map_mode,
         last_submit_seq,
         mut locks,
         ..
@@ -449,7 +542,13 @@ unsafe fn finalize_index_buffer(this: *mut Direct3DIndexBuffer9) {
         // A buffer released while locked still holds the backings renamed
         // under its open locks.
         locks.release(|page_box, seq| dev.queue_vbib_retention(buffer_id, page_box, seq));
-        dev.retire_released_buffer(buffer_id, current_box, last_submit_seq);
+        dev.retire_released_buffer(
+            buffer_id,
+            map_mode,
+            current_box,
+            backed_len,
+            last_submit_seq,
+        );
     }
     // SAFETY: both counters reached zero; `this` is the original
     // `Box::into_raw(Direct3DIndexBuffer9)` allocation.
@@ -756,7 +855,7 @@ extern "system" fn ib_lock(
                 let buffer_id = inner.buffer_id;
                 let old_seq = inner.last_submit_seq;
                 let logical_len = inner.length as usize;
-                let fresh = match dev.alloc_pagebox_capped(logical_len) {
+                let fresh = match dev.alloc_index_backing_capped(logical_len, inner.own_pages) {
                     Ok(value) => value,
                     Err(hr) => {
                         // SAFETY: `pp_data` is non-null (checked above) and per the D3D9 ABI
@@ -791,15 +890,15 @@ extern "system" fn ib_lock(
                             .write_ptr_at(0)
                             .expect("the fresh rename backing was just installed");
                         // SAFETY: both `old_box` and the fresh backing are
-                        // `PageBox`es of `logical_len` bytes; the two
-                        // allocations don't alias.
+                        // `PageBox`es of `logical_len` bytes; two allocations
+                        // or two slots, so they don't alias.
                         unsafe {
                             core::ptr::copy_nonoverlapping(old_box.as_ptr(), dst, logical_len);
                         }
                     }
                 }
                 dev.perf_mut().bump_ib_rename();
-                let renamed_bytes = inner.backing.padded_len();
+                let renamed_bytes = inner.backing.as_slice().len();
                 dev.perf_mut().bump_vbib_rename_bytes(renamed_bytes);
                 // An earlier Lock's pointer may still address the old backing,
                 // which then stays allocated until the last Unlock.
@@ -828,6 +927,9 @@ extern "system" fn ib_lock(
         unsafe { OutPtr::write_opt(pp_data, core::ptr::null_mut()) };
         return D3DERR_INVALIDCALL;
     };
+    if let Some(pages) = inner.backing.pages() {
+        crate::page_box_pool::debug_assert_lock_memory(pages);
+    }
     // A refused lock neither starts a new NOOVERWRITE promise nor adds
     // a mapping for Unlock to end.
     record_lock_boundary(
@@ -870,6 +972,9 @@ extern "system" fn ib_unlock(this: *mut c_void) -> i32 {
         LockEnd::StillOpen => return D3D_OK,
         LockEnd::Closed => {}
     }
+    if inner.backing.shares_page() && inner.backing.is_overrun() {
+        inner.note_overrun(dev);
+    }
     if inner.draw_time_upload {
         // The next draw that reads the buffer uploads `dirty`, so what the
         // game writes through the pointer after this `Unlock` reaches it too.
@@ -889,7 +994,7 @@ extern "system" fn ib_unlock(this: *mut c_void) -> i32 {
             return D3D_OK;
         };
         let size = (max - min) as usize;
-        let mut transient = match dev.alloc_pagebox_capped(size) {
+        let mut transient = match dev.alloc_upload_copy_capped(size) {
             Ok(value) => value,
             Err(hr) => return hr,
         };

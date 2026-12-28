@@ -12,7 +12,7 @@ use crate::{
         BindColorBackbufferRecord, BindColorStandaloneRecord, BindColorTextureRecord,
         BindDepthEagerRecord, BindDepthLazyRecord, BindDepthNoneRecord, ByteSpan, CarryDepthRecord,
         ClearColorRecord, ClearDepthStencilRecord, ColorFillRecord, CommandRecord,
-        DepthTransferRecord, IdRecord, QueryRecord, ReadColorToMemoryRecord,
+        DepthTransferRecord, DestroyBufferRecord, IdRecord, QueryRecord, ReadColorToMemoryRecord,
         ReadDeviceBufferRecord, ReadHandleRecord, RectRecord, ResampledTargetRecord,
         ResolveDepthTextureRecord, ResolveDynamicDepthRecord, RetireColorRecord,
         SetVertexSamplerRecord, SetVertexTextureRecord, SetViewportRecord, SlotRecord,
@@ -581,8 +581,10 @@ capture_control!(DestroyBufferOp, DestroyBuffer, v, recorder, scratch, tag, {
         recorder,
         scratch,
         tag,
-        IdRecord {
-            id: v.buffer_id.raw()
+        DestroyBufferRecord {
+            id: v.buffer_id.raw(),
+            after: v.after,
+            counted: v.counted
         }
     );
 });
@@ -958,8 +960,11 @@ impl CaptureControl for crate::encoder_data::StageUploadOp {
             EncoderOpcode::StageUpload,
             self,
             |v, destination, owners| {
-                let lease =
-                    GuestOwnedPageLease::new(v.page_box, owners.completion_pool, recycle_pool);
+                let lease = GuestOwnedPageLease::for_upload_copy(
+                    v.page_box,
+                    owners.completion_pool,
+                    recycle_pool,
+                );
                 let page = lease.descriptor();
                 owners.owned_pages.push(lease);
                 crate::encoder_records::write(

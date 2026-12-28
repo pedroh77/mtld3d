@@ -205,6 +205,11 @@ record!(BindColorTextureRecord {
     has_alpha: u32
 });
 record!(IdRecord { id: u64 });
+record!(DestroyBufferRecord {
+    id: u64,
+    after: u64,
+    counted: u64
+});
 record!(SlotRecord {
     value: u32,
     reserved: u32
