@@ -10,15 +10,70 @@
 //! into the device, so a thread holding the lock while it waits on them
 //! cannot form a cycle.
 //!
-//! Pure std. The `Mutex` guards the owner and depth for the few instructions
+//! A release frees the lock and wakes one waiter, and whichever thread comes
+//! first takes it, usually the one that just left: two threads that share a
+//! device would otherwise switch at every call. A waiter that nobody woke for
+//! `CLAIM_AFTER`, or that was woken `LOST_WAKES` times and found the lock taken
+//! or claimed each time, ends that. It claims the next turn, and a thread that
+//! finds the lock free but claimed waits as well, for up to `CLAIM_AFTER`, so
+//! the one that just left does not take it again. Which of several waiters that
+//! claim comes first is open; the others claim the turn after it.
+//!
+//! A waiter counts its wakes and reads no clock: it would do so under the
+//! mutex that every call on the device takes, and that costs two threads which
+//! contend for the lock a part of their calls. The wait before a claim is
+//! therefore at most `LOST_WAKES` sleeps, each ended by a wake before it times
+//! out. That is no fixed time and no number of turns: with short holds the
+//! other threads take many turns during one sleep.
+//!
+//! Every wait of `CLAIM_AFTER` can end late. It takes about 1.5 ms, and tens
+//! of milliseconds in a process the system runs in the background, where a
+//! claim next to holds of 5 ms has taken half a second.
+//!
+//! A claim lasts for one turn, and a waiter renews it each time it finds the
+//! lock taken. One the application terminates while it waits leaves at most
+//! one claim behind, which costs the next thread `CLAIM_AFTER` once. It also
+//! stays in the count of waiters, so every later release makes a wake call,
+//! needed or not. A thread terminated while it holds the lock keeps it, as it
+//! would keep a Win32 critical section.
+//!
+//! A thread that has waited two seconds for one holder logs who holds the lock
+//! and since which entry point, once per hold, so the log of a freeze names
+//! both sides. A D3D8 call enters through one function of `d3d9.dll`, so its
+//! hold names that function and not the D3D8 entry point. Only a thread that
+//! has to wait anyway sets a timeout.
+//!
+//! The `Mutex` guards the owner and depth for the few instructions
 //! of a state update, never across an entry point's body, so no panic can
 //! poison it while it matters; waiters block on a `Condvar` and are woken by
 //! the release that empties the lock.
 
+use core::fmt;
 use std::{
-    sync::{Condvar, Mutex, PoisonError},
+    panic::Location,
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
     thread::ThreadId,
+    time::Duration,
 };
+
+/// How long a thread sleeps before it claims the next turn, and how long a claim is honoured.
+///
+/// Far above what a call holds the lock for, so two threads that share a
+/// device do not switch at every call, and far below a frame.
+const CLAIM_AFTER: Duration = Duration::from_millis(1);
+
+/// How many wakes a thread loses to another before it claims the next turn.
+///
+/// Next to a thread that makes one short call after the other no sleep lasts
+/// [`CLAIM_AFTER`], so without a count the waiter would never claim.
+const LOST_WAKES: u32 = 100;
+
+/// How long a thread waits for one holder before it logs that.
+///
+/// Far above a frame, but no proof of a freeze: a display mode change waits up
+/// to two seconds for each window that answers no message, and a flush waits for
+/// the GPU without a limit, so a `Reset` that ends well can reach it.
+const LONG_WAIT: Duration = Duration::from_secs(2);
 
 /// Reentrant lock: an owner thread plus a depth.
 pub struct ApiLock {
@@ -30,8 +85,63 @@ pub struct ApiLock {
 struct Holder {
     owner: Option<ThreadId>,
     depth: u32,
+    /// Where the owner took the lock; that of the last owner while nobody holds it.
+    entered_at: Option<&'static Location<'static>>,
+    /// Counts the times the lock was taken, so a waiter knows one hold from the next.
+    hold: u32,
+    /// The hold a waiter has logged as long.
+    reported: Option<u32>,
     /// Work to run once the lock is released; see [`ApiLock::after_leave`].
     after: Vec<AfterLeave>,
+    /// The threads that wait.
+    waiting: u32,
+    /// Whether a thread that has waited long enough is to have the next turn.
+    ///
+    /// Set for as long as such a thread sleeps, so a release that finds it
+    /// unset has none of them to wake.
+    claimed: bool,
+}
+
+impl Holder {
+    /// Begin `thread`'s hold of the lock, which nobody holds; this is the turn a claim was for.
+    const fn begin(&mut self, thread: ThreadId, at: &'static Location<'static>) {
+        self.owner = Some(thread);
+        self.depth = 1;
+        self.entered_at = Some(at);
+        self.hold = self.hold.wrapping_add(1);
+        self.claimed = false;
+    }
+
+    /// Who has held the lock since `hold` began, the first time a waiter asks about that hold.
+    ///
+    /// `None` when the lock is free or another hold has begun since.
+    fn report_long(&mut self, hold: u32) -> Option<LongHold> {
+        let owner = self.owner?;
+        if self.hold != hold || self.reported == Some(hold) {
+            return None;
+        }
+        self.reported = Some(hold);
+        Some(LongHold {
+            owner,
+            entered_at: self.entered_at,
+        })
+    }
+}
+
+/// A hold a waiter reports, as its log line names it.
+struct LongHold {
+    owner: ThreadId,
+    entered_at: Option<&'static Location<'static>>,
+}
+
+impl fmt::Display for LongHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} holds it", self.owner)?;
+        if let Some(entered_at) = self.entered_at {
+            write!(f, " since the call that entered at {entered_at}")?;
+        }
+        f.write_str("; a display mode change or a flush can take this long; logged once per hold")
+    }
 }
 
 /// One call [`ApiLock::after_leave`] put off, and the address it is for.
@@ -47,7 +157,12 @@ impl ApiLock {
             holder: Mutex::new(Holder {
                 owner: None,
                 depth: 0,
+                entered_at: None,
+                hold: 0,
+                reported: None,
                 after: Vec::new(),
+                waiting: 0,
+                claimed: false,
             }),
             released: Condvar::new(),
         }
@@ -55,36 +170,95 @@ impl ApiLock {
 
     /// Take the lock for the calling thread, or deepen it if the thread holds it already.
     ///
-    /// Blocks while another thread holds it. The guard releases one level on
-    /// drop; a thread that entered three times deep releases on its third.
+    /// Blocks while another thread holds it, for as long as the module's
+    /// documentation says. The guard releases one level on drop; a thread that
+    /// entered three times deep releases on its third.
     ///
     /// # Safety
     /// `self` must outlive the returned guard: the guard releases through a
     /// raw pointer when dropped.
+    #[track_caller]
     pub unsafe fn enter(&self) -> ApiGuard {
-        let me = std::thread::current().id();
+        let thread = std::thread::current().id();
+        let at = Location::caller();
         let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            match holder.owner {
-                Some(owner) if owner == me => {
-                    holder.depth += 1;
-                    break;
-                }
-                None => {
-                    holder.owner = Some(me);
-                    holder.depth = 1;
-                    break;
-                }
-                Some(_) => {
-                    holder = self
-                        .released
-                        .wait(holder)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            }
+        match holder.owner {
+            Some(owner) if owner == thread => holder.depth += 1,
+            None if !holder.claimed => holder.begin(thread, at),
+            _ => holder = self.wait_for_turn(holder, thread, at, CLAIM_AFTER),
         }
         drop(holder);
         ApiGuard { lock: self }
+    }
+
+    /// Wait until `thread` holds the lock.
+    ///
+    /// Until it sleeps for `sleep` unwoken, or has lost [`LOST_WAKES`], it
+    /// takes the lock only when it finds it free and unclaimed. From then on it
+    /// takes it whenever it is free, and claims the next turn each time it is
+    /// not.
+    ///
+    /// Not inlined: [`Self::enter`] is part of every entry point of a device
+    /// with a lock, and almost none of those calls has to wait.
+    #[cold]
+    #[inline(never)]
+    fn wait_for_turn<'a>(
+        &'a self,
+        mut holder: MutexGuard<'a, Holder>,
+        thread: ThreadId,
+        at: &'static Location<'static>,
+        sleep: Duration,
+    ) -> MutexGuard<'a, Holder> {
+        let mut lost = 0;
+        holder.waiting += 1;
+        while (holder.owner.is_some() || holder.claimed) && lost < LOST_WAKES {
+            let (woken, waited) = self
+                .released
+                .wait_timeout(holder, sleep)
+                .unwrap_or_else(PoisonError::into_inner);
+            holder = woken;
+            lost = if waited.timed_out() {
+                LOST_WAKES
+            } else {
+                lost + 1
+            };
+        }
+        while holder.owner.is_some() {
+            holder.claimed = true;
+            holder = self.wait_for_release(holder, LONG_WAIT);
+        }
+        holder.waiting -= 1;
+        holder.begin(thread, at);
+        holder
+    }
+
+    /// Wait for a release, or for `limit`, after which a hold that lasted all of it is logged.
+    ///
+    /// The caller checks the owner again either way. The mutex is given up
+    /// for the log line, so the holder can leave meanwhile.
+    fn wait_for_release<'a>(
+        &'a self,
+        holder: MutexGuard<'a, Holder>,
+        limit: Duration,
+    ) -> MutexGuard<'a, Holder> {
+        let hold = holder.hold;
+        let (mut holder, waited) = self
+            .released
+            .wait_timeout(holder, limit)
+            .unwrap_or_else(PoisonError::into_inner);
+        if !waited.timed_out() {
+            return holder;
+        }
+        let Some(long) = holder.report_long(hold) else {
+            return holder;
+        };
+        drop(holder);
+        log::warn!(
+            target: crate::LOG_TARGET,
+            "{:?} has waited {limit:?} for the device's lock; {long}",
+            std::thread::current().id(),
+        );
+        self.holder.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Run `run(on)` on the thread that next releases the lock, right after it did.
@@ -100,7 +274,10 @@ impl ApiLock {
             .push(AfterLeave { run, on });
     }
 
-    /// Release one level; at depth zero the lock empties and one waiter wakes.
+    /// Release one level; at depth zero the lock is free.
+    ///
+    /// A claimed one wakes every waiter, since one that may not take it
+    /// yet would use up a single wake.
     ///
     /// Not inlined: every entry point drops a guard, also on a device without
     /// a lock, and as part of the drop this would save its registers ahead of
@@ -110,10 +287,15 @@ impl ApiLock {
         let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
         holder.depth -= 1;
         if holder.depth == 0 {
-            holder.owner = None;
             let after = core::mem::take(&mut holder.after);
+            holder.owner = None;
+            let (waiting, claimed) = (holder.waiting, holder.claimed);
             drop(holder);
-            self.released.notify_one();
+            if claimed {
+                self.released.notify_all();
+            } else if waiting != 0 {
+                self.released.notify_one();
+            }
             for work in after {
                 (work.run)(work.on);
             }
